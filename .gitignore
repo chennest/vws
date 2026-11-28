@@ -1,7 +1,6 @@
 # Binaries
 *.exe
-vws
-vws.exe
+/vws
 
 # Test artifacts
 *.test
