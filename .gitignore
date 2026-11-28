@@ -1,0 +1,14 @@
+# Binaries
+*.exe
+vws
+vws.exe
+
+# Test artifacts
+*.test
+coverage.out
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
