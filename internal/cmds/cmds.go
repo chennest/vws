@@ -25,6 +25,10 @@ Usage:
   vws list                                                     list item names
   vws get NAME [--field F]                                     print a secret value
   vws run ITEM... -- CMD ARGS...                               run with secrets in env
+  vws skill add SRC [--name N] [--target claude,codex,agents|all] [--scope global,project]
+                                                               install a skill to agents
+  vws skill update --name N                                    re-sync from recorded source
+  vws skill remove NAME / vws skill list                       manage installed skills
   vws logout                                                   wipe all stored state
   vws version
 
