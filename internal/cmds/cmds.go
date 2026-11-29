@@ -24,7 +24,7 @@ Usage:
   vws sync                                                     refresh vault cache
   vws list                                                     list item names
   vws get NAME [--field F]                                     print a secret value
-  vws run ITEM... -- CMD ARGS...                               run with secrets in env
+  vws run ITEM[:USERNAME]... [--username U] -- CMD ARGS...                               run with secrets in env
   vws skill add SRC [--name N] [--target claude,codex,agents|all] [--scope global,project]
                                                                install a skill to agents
   vws skill update --name N                                    re-sync from recorded source
@@ -44,7 +44,7 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.2.2"
+const Version = "vws 0.3.0"
 
 // Login stores the server + OAuth2 API key and validates them.
 func Login(args []string) error {
@@ -333,7 +333,11 @@ func List(args []string) error {
 			fmt.Printf("  %s  [org — unsupported]\n", it.Name)
 			continue
 		}
-		fmt.Printf("  %s\n", it.Name)
+		u := it.Username
+		if u == "" {
+			u = "—"
+		}
+		fmt.Printf("  %-40s %s\n", it.Name, u)
 	}
 	if len(items) == 0 {
 		fmt.Println("(vault is empty)")
@@ -369,11 +373,12 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 func Get(args []string) error {
 	fs := flag.NewFlagSet("get", flag.ExitOnError)
 	field := fs.String("field", "password", "field: password|username|uri|notes|totp or a custom field name")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"field": true})); err != nil {
+	user := fs.String("username", "", "pick this account when several items share one name")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"field": true, "username": true})); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: vws get NAME [--field F]")
+		return fmt.Errorf("usage: vws get NAME [--field F] [--username U]")
 	}
 	key, err := unlockedKey()
 	if err != nil {
@@ -383,15 +388,10 @@ func Get(args []string) error {
 	if err != nil {
 		return err
 	}
-	matches := findItems(items, fs.Arg(0))
-	switch len(matches) {
-	case 0:
-		return fmt.Errorf("no item named %q", fs.Arg(0))
-	case 1:
-	default:
-		return fmt.Errorf("ambiguous name %q matches %d items", fs.Arg(0), len(matches))
+	it, err := selectItem(items, fs.Arg(0), *user)
+	if err != nil {
+		return err
 	}
-	it := matches[0]
 	switch strings.ToLower(*field) {
 	case "password":
 		fmt.Println(it.Password)
@@ -423,6 +423,57 @@ func findItems(items []plainItem, name string) []plainItem {
 		}
 	}
 	return out
+}
+
+// selectItem resolves one item by (name, username). Same-site
+// multi-account vaults legitimately contain several items with one name;
+// --username picks between them instead of failing.
+// parseSelector splits an inline "name:username" selector (first colon).
+func parseSelector(sel string) (name, username string) {
+	if i := strings.IndexByte(sel, ':'); i >= 0 {
+		return sel[:i], sel[i+1:]
+	}
+	return sel, ""
+}
+
+func selectItem(items []plainItem, sel, fallbackUser string) (*plainItem, error) {
+	name, user := parseSelector(sel)
+	if user == "" {
+		user = fallbackUser
+	}
+	matches := findItems(items, name)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no item named %q", name)
+	}
+	if len(matches) == 1 {
+		if user != "" && !strings.EqualFold(matches[0].Username, user) {
+			return nil, fmt.Errorf("item %q has username %q, not %q", name, matches[0].Username, user)
+		}
+		return &matches[0], nil
+	}
+	if user != "" {
+		var filtered []plainItem
+		for _, m := range matches {
+			if strings.EqualFold(m.Username, user) {
+				filtered = append(filtered, m)
+			}
+		}
+		switch len(filtered) {
+		case 1:
+			return &filtered[0], nil
+		case 0:
+			return nil, fmt.Errorf("no item %q with username %q", name, user)
+		}
+	}
+	var users []string
+	for _, m := range matches {
+		u := m.Username
+		if u == "" {
+			u = "(no username)"
+		}
+		users = append(users, u)
+	}
+	return nil, fmt.Errorf("ambiguous name %q matches %d items (usernames: %s); use --username to select one", name, len(matches), strings.Join(users, ", "))
 }
 
 func envName(prefix, field string) string {
@@ -465,7 +516,8 @@ func Run(args []string) error {
 	}
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	infoOnly := fs.Bool("info", false, "print the variables that would be injected and exit")
-	if err := fs.Parse(reorderFlags(head, nil)); err != nil {
+	user := fs.String("username", "", "pick this account when several items share one name")
+	if err := fs.Parse(reorderFlags(head, map[string]bool{"username": true})); err != nil {
 		return err
 	}
 	rest := append(append([]string{}, fs.Args()...), tail...)
@@ -487,26 +539,50 @@ func Run(args []string) error {
 		return err
 	}
 
-	envVars := map[string]string{}
+	// Resolve every selection first: inline "name:username" selectors win
+	// over the global --username, which applies to plain names only.
+	type chosenItem struct {
+		item   plainItem
+		prefix string
+	}
+	var chosen []chosenItem
+	prefixCount := map[string]int{}
 	for _, n := range names {
-		matches := findItems(items, n)
-		if len(matches) == 0 {
-			return fmt.Errorf("no item named %q", n)
+		it, err := selectItem(items, n, *user)
+		if err != nil {
+			return err
 		}
-		if len(matches) > 1 {
-			return fmt.Errorf("ambiguous name %q matches %d items", n, len(matches))
+		chosen = append(chosen, chosenItem{item: *it, prefix: it.Name})
+		prefixCount[it.Name]++
+	}
+	// Same-name multi-account injection: when one name is selected several
+	// times (different accounts), fold the username into the env prefix
+	// instead of silently overwriting — SITE_ADMIN_PASSWORD /
+	// SITE_READER_PASSWORD rather than one winner.
+	for i := range chosen {
+		if prefixCount[chosen[i].prefix] > 1 && chosen[i].item.Username != "" {
+			chosen[i].prefix = chosen[i].item.Name + "_" + chosen[i].item.Username
 		}
-		it := matches[0]
-		p := it.Name
-		add := func(k, v string) {
-			if v == "" {
-				return
+	}
+
+	envVars := map[string]string{}
+	var order []string
+	var collisions []string
+	add := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if prev, exists := envVars[k]; exists {
+			if prev != v {
+				collisions = append(collisions, k)
 			}
-			if prev, exists := envVars[k]; exists && prev != v {
-				return // collision across sources is fatal below only if same key differs; keep first
-			}
-			envVars[k] = v
+			return
 		}
+		envVars[k] = v
+		order = append(order, k)
+	}
+	for _, ch := range chosen {
+		it, p := ch.item, ch.prefix
 		add(envName(p, "username"), it.Username)
 		add(envName(p, "password"), it.Password)
 		add(envName(p, "uri"), it.URI)
@@ -515,6 +591,9 @@ func Run(args []string) error {
 		for _, f := range it.Fields {
 			add(envName(p, f.Name), f.Value)
 		}
+	}
+	if len(collisions) > 0 {
+		return fmt.Errorf("environment variable collision(s) after normalization: %s — refusing to silently overwrite a secret; use distinct item names", strings.Join(collisions, ", "))
 	}
 
 	if *infoOnly {

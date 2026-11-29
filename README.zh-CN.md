@@ -42,6 +42,18 @@ vws lock / vws logout
 
 flag 位置随意（条目名前后均可）。
 
+### 同站多账号
+
+同名条目可以有多个（同网站不同账号）。用内联 `名字:用户名` 选择器或 `--username` 选一个；
+要同时注入两个账号，变量名会自动带上用户名前缀：
+
+```bash
+vws get "newapi.example.com:read_user" --field password
+vws run "newapi.example.com" --username read_user -- python x.py
+vws run "newapi.example.com:admin" "newapi.example.com:read_user" -- python x.py
+# → NEWAPI_EXAMPLE_COM_ADMIN_PASSWORD、NEWAPI_EXAMPLE_COM_READ_USER_PASSWORD ……
+```
+
 ## skill 分发
 
 把一个技能（含 `SKILL.md` 的目录）从单一源安装到所有 agent 生态：

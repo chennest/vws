@@ -21,7 +21,7 @@ description: 使用 vws（Vaultwarden secrets CLI）把个人 Bitwarden/Vaultwar
 | 认证 | Bitwarden OAuth2 client credentials（网页库 设置→安全→API Key 生成），token 自动刷新（401 重试） |
 | 密钥链 | PBKDF2/Argon2id KDF（salt=email，Argon2 先 SHA-256 预哈希密码）→ HKDF-Expand("enc"/"mac") stretch → AES-256-CBC + HMAC-SHA256 解密 `2.<iv>\|<ct>\|<mac>` |
 | 存储 | client secret / tokens / 解密后用户密钥 → **Windows 凭据管理器**（keyring）；磁盘只有非敏感 config.json + 加密态 sync 缓存（`%APPDATA%\vws\`） |
-| run 注入 | 子进程环境先剥离所有 `VWS_*` 变量再叠加所选条目字段；变量名冲突/条目名歧义直接拒绝 |
+| run 注入 | 子进程环境先剥离所有 `VWS_*` 变量再叠加所选条目字段；变量名冲突直接拒绝；同名多账号可用 `名字:用户名` 选择或同时注入（变量带用户名前缀） |
 
 ## 秘钥命令速查
 
@@ -34,8 +34,10 @@ vws sync                                                              # 刷新�
 # 日常使用
 vws list                                    # 列出全部条目名
 vws get "条目名" --field username           # 取单值（password/username/uri/notes/totp/自定义字段名）
+vws get "api.example.com:read_user" --field password   # 多账号：名字:用户名 内联选择
 vws run "条目名" --info                     # 预览会注入哪些变量名（不吐值）
 vws run "条目名" -- python demo.py          # 注入 <NAME>_USERNAME/_PASSWORD/_URI/自定义字段 后执行
+vws run "站点:admin" "站点:reader" -- cmd   # 同站双账号同时注入：变量自动带用户名前缀 SITE_ADMIN_* / SITE_READER_*
 vws lock / vws logout                       # 锁定 / 清除全部本地状态
 ```
 

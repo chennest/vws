@@ -48,6 +48,19 @@ vws lock / vws logout
 
 Flags may appear before or after positional arguments.
 
+### Multi-account items
+
+Several items can share one name (same site, different accounts). Select one
+with an inline `name:username` selector or `--username`; inject both at once
+and the variables carry the username in the prefix:
+
+```bash
+vws get "newapi.example.com:read_user" --field password
+vws run "newapi.example.com" --username read_user -- python x.py
+vws run "newapi.example.com:admin" "newapi.example.com:read_user" -- python x.py
+# → NEWAPI_EXAMPLE_COM_ADMIN_PASSWORD, NEWAPI_EXAMPLE_COM_READ_USER_PASSWORD, ...
+```
+
 ## Skill distribution
 
 Install a skill (a directory with `SKILL.md`) into every agent ecosystem
