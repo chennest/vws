@@ -36,6 +36,8 @@ func main() {
 		err = cmds.Skill(os.Args[2:])
 	case "upgrade":
 		err = cmds.Upgrade(os.Args[2:])
+	case "install":
+		err = cmds.Install(os.Args[2:])
 	case "logout":
 		err = cmds.Logout()
 	case "version", "-v", "--version":

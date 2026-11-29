@@ -251,6 +251,7 @@ func Upgrade(args []string) error {
 		fmt.Printf("（旧版本 %s 将在下次升级时清理）\n", old)
 	}
 	fmt.Printf("已升级到 %s：%s\n", rel.TagName, exe)
+	syncInstalledCopy(newBin)
 	return nil
 }
 

@@ -10,7 +10,7 @@ description: 使用 vws（Vaultwarden secrets CLI）把个人 Bitwarden/Vaultwar
 定位对齐官方付费的 Bitwarden Secrets Manager（`bws`），但服务端是自托管的 Vaultwarden，免费。
 
 - **源码**：`D:/002-code/vws`（GitHub 私有仓库 `chennest/vws`，本文件即仓库内 `.agents/skills/vws/SKILL.md`）
-- **二进制**：`D:/002-code/vws/vws.exe`（未入 PATH 时用全路径）
+- **已安装副本**：`~/.local/bin/vws(.exe)`——三平台统一安装位（`vws install` 装的，upgrade 会自动同步刷新它）
 - **服务端**：`https://vault.example.com`（自托管 Vaultwarden）
 - **依赖**：Go 1.26+（`GOPROXY=https://goproxy.cn,direct`；GOSUMDB 用 `sum.golang.org` 走代理，勿用 sum.golang.google.cn）
 
@@ -67,15 +67,19 @@ vws skill list                                       # 列出各 agent 各 scope
 - 安装时会写入 `.vws-source.json` 记录源路径，`update` 靠它增量重同步；源目录里的旧 manifest 不会被拷贝
 - **标准工作流**：改仓库里的 `.agents/skills/vws/SKILL.md` → `vws skill add .agents/skills/vws` 全量覆盖 → git push
 
-## 自升级
+## 安装与自升级
 
 ```powershell
-vws upgrade                    # 升到最新 GitHub Release（私有仓库，走 gh auth token / GITHUB_TOKEN）
-vws upgrade --version v0.2.0   # 升到指定版本
+# 新机器：clone 后编译安装（或 gh release download 拉产物解压到 ~/.local/bin）
+go build -ldflags "-s -w" -o vws.exe .
+vws install                 # 装到 ~/.local/bin（三平台统一）；Windows 自动写用户 PATH，POSIX 打印 rc 配置行
+
+vws upgrade                 # 升到最新 GitHub Release（私有仓库，走 gh auth token / GITHUB_TOKEN）
+vws upgrade --version v0.2.1  # 升到指定版本
 ```
 
-- 下载对应平台产物 → sha256 校验（checksums.txt）→ 原地替换当前二进制；Windows 下旧文件存为 `.old`，下次升级自动清理
-- **发版流程**：改代码 → `git push`（CI 跑 vet/test/build）→ `git tag vX.Y.Z && git push --tags` → Release 工作流构建五平台产物（windows/linux×2/darwin×2）+ checksums + GitHub Release → 本机 `vws upgrade`
+- 下载对应平台产物 → sha256 校验（checksums.txt）→ 原地替换当前二进制，**并自动同步刷新 `~/.local/bin` 安装副本**；Windows 下旧文件存为 `.old`，下次升级自动清理
+- **发版流程**：改代码 → `git push`（CI 跑 vet/test/build）→ `git tag vX.Y.Z && git push --tags` → Release 工作流构建五平台产物（windows/linux×2/darwin×2）+ checksums + GitHub Release → 各机器 `vws upgrade`
 
 ## 已知坑（2026-11-28 实战验证）
 

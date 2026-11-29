@@ -30,6 +30,7 @@ Usage:
   vws skill update --name N                                    re-sync from recorded source
   vws skill remove NAME / vws skill list                       manage installed skills
   vws upgrade [--version vX.Y.Z]                               self-upgrade from GitHub Release
+  vws install [--dir D]                                        安装到 ~/.local/bin 并配好 PATH
   vws logout                                                   wipe all stored state
   vws version
 
@@ -43,7 +44,7 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.2.0"
+const Version = "vws 0.2.1"
 
 // Login stores the server + OAuth2 API key and validates them.
 func Login(args []string) error {
