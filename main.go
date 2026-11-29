@@ -34,6 +34,8 @@ func main() {
 		err = cmds.Run(os.Args[2:])
 	case "skill":
 		err = cmds.Skill(os.Args[2:])
+	case "upgrade":
+		err = cmds.Upgrade(os.Args[2:])
 	case "logout":
 		err = cmds.Logout()
 	case "version", "-v", "--version":

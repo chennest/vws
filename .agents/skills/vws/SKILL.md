@@ -67,6 +67,16 @@ vws skill list                                       # 列出各 agent 各 scope
 - 安装时会写入 `.vws-source.json` 记录源路径，`update` 靠它增量重同步；源目录里的旧 manifest 不会被拷贝
 - **标准工作流**：改仓库里的 `.agents/skills/vws/SKILL.md` → `vws skill add .agents/skills/vws` 全量覆盖 → git push
 
+## 自升级
+
+```powershell
+vws upgrade                    # 升到最新 GitHub Release（私有仓库，走 gh auth token / GITHUB_TOKEN）
+vws upgrade --version v0.2.0   # 升到指定版本
+```
+
+- 下载对应平台产物 → sha256 校验（checksums.txt）→ 原地替换当前二进制；Windows 下旧文件存为 `.old`，下次升级自动清理
+- **发版流程**：改代码 → `git push`（CI 跑 vet/test/build）→ `git tag vX.Y.Z && git push --tags` → Release 工作流构建五平台产物（windows/linux×2/darwin×2）+ checksums + GitHub Release → 本机 `vws upgrade`
+
 ## 已知坑（2026-11-28 实战验证）
 
 1. **保护字符串分隔符是 `|` 不是 `.`**：Bitwarden 格式为 `2.<iv>|<ct>|<mac>`（版本号后一个点，三段之间竖线）。写错会报 `malformed type-2 protected string`。
