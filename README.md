@@ -1,43 +1,105 @@
 # vws — Vaultwarden secrets for local commands
 
-一个极简的「Vaultwarden 版 bws」：把库里的秘钥在运行时注入子进程环境变量，
-AI / 脚本上下文永远见不到明文落盘。Go 实现，单二进制，零运行时依赖。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## 设计
+A minimal, self-hosted "bws for Vaultwarden": fetch secrets from your
+Bitwarden/Vaultwarden vault and inject them as environment variables into
+local commands at run time. AI agents and scripts never see plaintext on
+disk or in their context. Single Go binary, zero runtime dependencies.
 
-- **认证**：Bitwarden OAuth2 client credentials（网页库 Settings → Security → API Key 生成），
-  token 自动刷新；client secret / tokens / 解密后的用户密钥全部存 **OS keyring**
-  （Windows 凭据管理器），磁盘上只有加密的 vault 缓存和非敏感 config。
-- **加密**：标准 Bitwarden 密钥链——PBKDF2/Argon2id KDF（salt=email，Argon2 先 SHA-256
-  预哈希密码）→ HKDF-Expand("enc"/"mac") stretch → AES-256-CBC + HMAC-SHA256 解密
-  `2.<iv>.<ct>.<mac>`，MAC 校验失败即拒绝。
-- **run 注入**：子进程环境剥离所有 `VWS_*` 变量，只叠加所选条目的
-  `<NAME>_USERNAME / _PASSWORD / _URI / _NOTES / _TOTP` 与自定义字段。
+## Why
 
-## 用法
+Bitwarden's official Secrets Manager (`bws`) is a paid, closed-source
+service. [Vaultwarden](https://github.com/dani-garcia/vaultwarden) — the
+self-hosted Bitwarden-compatible server — will never support its API (the
+maintainers have said so outright: licensing + a completely different
+access model). `vws` gives you the `bws` workflow — machine-friendly
+auth, `run`-style env injection, no plaintext on disk — on top of the
+vault you already run.
+
+## Design
+
+- **Auth** — Bitwarden OAuth2 client credentials (generate an API key in
+  the web vault under Settings → Security → API Key). Tokens refresh
+  automatically on 401. The client secret, tokens, and the decrypted user
+  key live in the **OS keyring** (Windows Credential Manager / Keychain /
+  Secret Service); the on-disk vault cache stays encrypted.
+- **Crypto** — the standard Bitwarden chain: PBKDF2/Argon2id KDF
+  (salt = email; Argon2 pre-hashes the password with SHA-256) →
+  HKDF-Expand("enc"/"mac") stretch → AES-256-CBC + HMAC-SHA256 for
+  `2.<iv>|<ct>|<mac>` protected strings. MAC mismatch = hard reject.
+- **run injection** — the child environment is stripped of all `VWS_*`
+  variables first, then the selected item's `USERNAME / PASSWORD / URI /
+  NOTES / TOTP` and custom fields are added as `<NAME>_*`.
+
+## Usage
 
 ```bash
-vws login   --server https://vault.example.com --client-id user.xxxx   # secret 会提示输入
-vws unlock                                                            # 输主密码，派生密钥存 keyring
-vws sync                                                              # 拉取/刷新库缓存
-vws list                                                              # 列出条目
-vws get "GitHub" --field password                                     # 取单个值
-vws run "GitHub" -- python demo.py                                    # 注入 GITHUB_USERNAME 等
+vws login   --server https://vault.example.com --client-id user.xxxx   # secret is prompted
+vws unlock                                                            # master password → keys to keyring
+vws sync                                                              # refresh vault cache
+
+vws list                                    # list item names
+vws get "GitHub" --field password           # print one value
+vws run "GitHub" --info                     # preview variable names (no values)
+vws run "GitHub" -- python demo.py          # inject GITHUB_USERNAME etc., then run
 vws lock / vws logout
 ```
 
-## 已知限制（MVP）
+Flags may appear before or after positional arguments.
 
-- 组织（org）条目需要 RSA 组织密钥链，暂不支持，`list` 中会标注。
-- KDF 参数优先取 config，缺失时走 `/identity/accounts/prelogin`。
-- 无写入/创建条目能力（只读）。
+## Skill distribution
 
-## 构建
+Install a skill (a directory with `SKILL.md`) into every agent ecosystem
+you use, from one source:
 
 ```bash
-go build -ldflags "-s -w" -o vws.exe .
-go test ./...
+vws skill add ~/my-skill                     # all agents, global scope
+vws skill add ~/my-skill --target claude,codex --scope project
+vws skill update --name my-skill             # re-sync from the recorded source
+vws skill remove my-skill / vws skill list
 ```
 
-依赖仅 `golang.org/x/crypto`、`golang.org/x/term`、`zalando/go-keyring`。
-参考实现：haydonryan/vaultwarden-cli（Rust，逻辑蓝本）。
+| target  | global              | project (cwd)  |
+|---------|---------------------|----------------|
+| claude  | `~/.claude/skills/` | `.claude/skills/` |
+| codex   | `~/.codex/skills/`  | `.codex/skills/`  |
+| agents  | `~/.agents/skills/` | `.agents/skills/` |
+
+## Install & upgrade
+
+```bash
+go build -ldflags "-s -w" -o vws . && vws install   # ~/.local/bin on every platform
+vws upgrade                                          # latest GitHub Release (sha256-verified)
+vws upgrade --version v0.2.2
+```
+
+- `install` copies the binary to `~/.local/bin` (Windows: also writes the
+  user PATH via the registry — no `setx` truncation; POSIX: prints the rc
+  line to add).
+- `upgrade` downloads the matching platform artifact, verifies it against
+  `checksums.txt`, replaces itself in place, and refreshes the installed
+  copy. Old files are kept as `.old` and cleaned on the next upgrade.
+- Releases: pushing a `v*` tag builds five platform artifacts via GitHub
+  Actions (windows-amd64, linux-amd64/arm64, darwin-amd64/arm64).
+
+## Known limitations
+
+- Organization (org) items need the RSA org-key chain — not supported;
+  marked in `list`.
+- Import-damaged vault items are skipped with a warning rather than
+  aborting the whole command.
+- Read-only: no create/update of vault items.
+- KDF parameters come from local config, falling back to
+  `/identity/accounts/prelogin`.
+
+## Build & test
+
+```bash
+go vet ./... && go test ./...
+go build -ldflags "-s -w" -o vws .
+```
+
+Dependencies: `golang.org/x/crypto`, `golang.org/x/term`,
+`zalando/go-keyring`, `golang.org/x/sys`.
+Reference implementation: [haydonryan/vaultwarden-cli](https://github.com/haydonryan/vaultwarden-cli) (Rust — the logic blueprint).
