@@ -251,8 +251,26 @@ func Upgrade(args []string) error {
 		fmt.Printf("（旧版本 %s 将在下次升级时清理）\n", old)
 	}
 	fmt.Printf("已升级到 %s：%s\n", rel.TagName, exe)
-	syncInstalledCopy(newBin)
+	if !samePath(exe, installedPath()) {
+		syncInstalledCopy(newBin)
+	}
 	return nil
+}
+
+// samePath compares two paths for equality (case-insensitive on Windows).
+func samePath(a, b string) bool {
+	absA, err := filepath.Abs(a)
+	if err != nil {
+		absA = a
+	}
+	absB, err := filepath.Abs(b)
+	if err != nil {
+		absB = b
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(absA), filepath.Clean(absB))
+	}
+	return filepath.Clean(absA) == filepath.Clean(absB)
 }
 
 func resolveSymlink(path string) (string, error) {

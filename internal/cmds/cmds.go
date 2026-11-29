@@ -44,7 +44,7 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.2.1"
+const Version = "vws 0.2.2"
 
 // Login stores the server + OAuth2 API key and validates them.
 func Login(args []string) error {
