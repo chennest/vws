@@ -34,7 +34,9 @@ vws sync                                                              # 刷新�
 # 日常使用
 vws list                                    # 列出全部条目名
 vws get "条目名" --field username           # 取单值（password/username/uri/notes/totp/自定义字段名）
-vws get "api.example.com:read_user" --field password   # 多账号：名字:用户名 内联选择
+'vws get "api.example.com:read_user" --field password   # 多账号：名字:用户名 内联选择
+vws get "http://h:5174:admin" --field password            # URL 型条目名：按最后一个冒号拆用户名
+# 选择器解析顺序：整串先按字面名精确匹配（URL 名含冒号不会被拆）→ 不命中才按 名字:用户名 拆（末冒号）→ --username 兜底'
 vws run "条目名" --info                     # 预览会注入哪些变量名（不吐值）
 vws run "条目名" -- python demo.py          # 注入 <NAME>_USERNAME/_PASSWORD/_URI/自定义字段 后执行
 vws run "站点:admin" "站点:reader" -- cmd   # 同站双账号同时注入：变量自动带用户名前缀 SITE_ADMIN_* / SITE_READER_*

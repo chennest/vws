@@ -44,7 +44,7 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.3.0"
+const Version = "vws 0.3.1"
 
 // Login stores the server + OAuth2 API key and validates them.
 func Login(args []string) error {
@@ -428,15 +428,53 @@ func findItems(items []plainItem, name string) []plainItem {
 // selectItem resolves one item by (name, username). Same-site
 // multi-account vaults legitimately contain several items with one name;
 // --username picks between them instead of failing.
-// parseSelector splits an inline "name:username" selector (first colon).
+// parseSelector splits an inline "name:username" selector at the LAST
+// colon: item names are often URLs ("http://host:port") that contain
+// colons themselves, and literal-first matching has already had its chance.
 func parseSelector(sel string) (name, username string) {
-	if i := strings.IndexByte(sel, ':'); i >= 0 {
+	if i := strings.LastIndexByte(sel, ':'); i >= 0 {
 		return sel[:i], sel[i+1:]
 	}
 	return sel, ""
 }
 
+// filterByUser narrows a candidate list to items whose username matches
+// (case-insensitive). Returns nil when nothing matches.
+func filterByUser(cands []plainItem, user string) []plainItem {
+	var filtered []plainItem
+	for _, m := range cands {
+		if strings.EqualFold(m.Username, user) {
+			filtered = append(filtered, m)
+		}
+	}
+	return filtered
+}
+
+// selectItem resolves one vault item from a selector. Resolution order:
+//
+//  1. Literal match: any item whose name equals the WHOLE selector —
+//     vault items are frequently named after URLs ("http://host:port"),
+//     so a literal hit means the string is a name and it is never split.
+//     Multiple literal hits (multi-account) narrow via fallbackUser.
+//  2. Inline selector: "name:username" when no item carries the literal name.
+//  3. fallbackUser (--username) applies when the selector has no inline part.
+//
+// Ambiguity (several items sharing the name) is an error listing the
+// candidate usernames — never a silent guess.
 func selectItem(items []plainItem, sel, fallbackUser string) (*plainItem, error) {
+	if literal := findItems(items, sel); len(literal) > 0 {
+		if fallbackUser != "" {
+			if filtered := filterByUser(literal, fallbackUser); len(filtered) == 1 {
+				return &filtered[0], nil
+			} else if len(filtered) == 0 {
+				return nil, fmt.Errorf("no item %q with username %q", sel, fallbackUser)
+			}
+		}
+		if len(literal) == 1 {
+			return &literal[0], nil
+		}
+		return nil, ambiguityError(literal, sel)
+	}
 	name, user := parseSelector(sel)
 	if user == "" {
 		user = fallbackUser
@@ -452,28 +490,31 @@ func selectItem(items []plainItem, sel, fallbackUser string) (*plainItem, error)
 		return &matches[0], nil
 	}
 	if user != "" {
-		var filtered []plainItem
-		for _, m := range matches {
-			if strings.EqualFold(m.Username, user) {
-				filtered = append(filtered, m)
-			}
-		}
-		switch len(filtered) {
-		case 1:
+		if filtered := filterByUser(matches, user); len(filtered) == 1 {
 			return &filtered[0], nil
-		case 0:
+		} else if len(filtered) == 0 {
 			return nil, fmt.Errorf("no item %q with username %q", name, user)
 		}
 	}
+	return nil, ambiguityError(matches, name)
+}
+
+// ambiguityError lists the distinct usernames of the candidates so the user
+// can pick one with --username or an inline selector.
+func ambiguityError(cands []plainItem, name string) error {
 	var users []string
-	for _, m := range matches {
+	seenUser := map[string]bool{}
+	for _, m := range cands {
 		u := m.Username
 		if u == "" {
 			u = "(no username)"
 		}
-		users = append(users, u)
+		if !seenUser[strings.ToLower(u)] {
+			seenUser[strings.ToLower(u)] = true
+			users = append(users, u)
+		}
 	}
-	return nil, fmt.Errorf("ambiguous name %q matches %d items (usernames: %s); use --username to select one", name, len(matches), strings.Join(users, ", "))
+	return fmt.Errorf("ambiguous name %q matches %d items (usernames: %s); use --username to select one", name, len(cands), strings.Join(users, ", "))
 }
 
 func envName(prefix, field string) string {
@@ -547,11 +588,20 @@ func Run(args []string) error {
 	}
 	var chosen []chosenItem
 	prefixCount := map[string]int{}
+	seenSel := map[string]bool{}
 	for _, n := range names {
 		it, err := selectItem(items, n, *user)
 		if err != nil {
 			return err
 		}
+		// The same account selected twice ("x:a" "x:a", or "x" "x:a") is
+		// one injection, not two — otherwise the prefix would wrongly
+		// switch to the username-suffixed form.
+		dedupe := strings.ToLower(it.Name) + "\x00" + strings.ToLower(it.Username)
+		if seenSel[dedupe] {
+			continue
+		}
+		seenSel[dedupe] = true
 		chosen = append(chosen, chosenItem{item: *it, prefix: it.Name})
 		prefixCount[it.Name]++
 	}
