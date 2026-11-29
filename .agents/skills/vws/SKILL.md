@@ -9,8 +9,8 @@ description: 使用 vws（Vaultwarden secrets CLI）把个人 Bitwarden/Vaultwar
 运行时注入子进程环境变量；同时内置 `skill` 子命令把技能文件分发到各 agent 生态。
 定位对齐官方付费的 Bitwarden Secrets Manager（`bws`），但服务端是自托管的 Vaultwarden，免费。
 
-- **源码**：`D:/002-coder/vws`（GitHub 私有仓库 `chennest/vws`，本文件即仓库内 `.agents/skills/vws/SKILL.md`）
-- **二进制**：`D:/002-coder/vws/vws.exe`（未入 PATH 时用全路径）
+- **源码**：`D:/002-code/vws`（GitHub 私有仓库 `chennest/vws`，本文件即仓库内 `.agents/skills/vws/SKILL.md`）
+- **二进制**：`D:/002-code/vws/vws.exe`（未入 PATH 时用全路径）
 - **服务端**：`https://vault.example.com`（自托管 Vaultwarden）
 - **依赖**：Go 1.26+（`GOPROXY=https://goproxy.cn,direct`；GOSUMDB 用 `sum.golang.org` 走代理，勿用 sum.golang.google.cn）
 
@@ -80,7 +80,7 @@ vws skill list                                       # 列出各 agent 各 scope
 ## 重新编译
 
 ```powershell
-Set-Location D:/002-coder/vws
+Set-Location D:/002-code/vws
 go vet ./... ; go test ./...
 go build -ldflags "-s -w" -o vws.exe .
 ```
