@@ -1,12 +1,18 @@
 package cmds
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"vws/internal/api"
+	"vws/internal/bwcrypto"
 	"vws/internal/store"
 )
 
@@ -205,5 +211,100 @@ func TestPreloginKdf(t *testing.T) {
 	})
 	if pbkdf.Type != 0 || pbkdf.Iterations != 600000 {
 		t.Fatalf("unexpected pbkdf2 kdf: %+v", pbkdf)
+	}
+}
+
+func encryptType2ForTest(t *testing.T, k *bwcrypto.SymmetricKey, pt []byte) string {
+	t.Helper()
+	iv := []byte("0123456789abcdef")
+	block, err := aes.NewCipher(k.EncKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := aes.BlockSize - len(pt)%aes.BlockSize
+	padded := make([]byte, len(pt)+pad)
+	copy(padded, pt)
+	for i := len(pt); i < len(padded); i++ {
+		padded[i] = byte(pad)
+	}
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, padded)
+	m := hmac.New(sha256.New, k.MacKey)
+	m.Write(iv)
+	m.Write(ct)
+	mac := m.Sum(nil)
+	b64 := base64.StdEncoding.EncodeToString
+	return "2." + b64(iv) + "|" + b64(ct) + "|" + b64(mac)
+}
+
+func TestDecryptCiphersPerCipherKey(t *testing.T) {
+	rawUserKey := make([]byte, 64)
+	rawItemKey := make([]byte, 64)
+	for i := range rawUserKey {
+		rawUserKey[i] = byte(i + 1)
+		rawItemKey[i] = byte(200 - i)
+	}
+	userKey, err := bwcrypto.NewSymmetricKey(rawUserKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemKey, err := bwcrypto.NewSymmetricKey(rawItemKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacy := api.Cipher{
+		ID:    "legacy-1",
+		Name:  encryptType2ForTest(t, userKey, []byte("legacy.example.com")),
+		Notes: encryptType2ForTest(t, userKey, []byte("legacy-note")),
+	}
+	perCipher := api.Cipher{
+		ID:    "modern-1",
+		Key:   encryptType2ForTest(t, userKey, rawItemKey),
+		Name:  encryptType2ForTest(t, itemKey, []byte("grafana.tai.deeepseek.net")),
+		Notes: encryptType2ForTest(t, itemKey, []byte("modern-note")),
+		Login: &struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			TOTP     string `json:"totp"`
+			Uris     []struct {
+				Uri string `json:"uri"`
+			} `json:"uris"`
+		}{
+			Username: encryptType2ForTest(t, itemKey, []byte("admin")),
+			Password: encryptType2ForTest(t, itemKey, []byte("s3cr3t")),
+			Uris: []struct {
+				Uri string `json:"uri"`
+			}{{Uri: encryptType2ForTest(t, itemKey, []byte("https://grafana.tai.deeepseek.net"))}},
+		},
+		Fields: []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+			Type  int    `json:"type"`
+		}{{
+			Name:  encryptType2ForTest(t, itemKey, []byte("token")),
+			Value: encryptType2ForTest(t, itemKey, []byte("tok-123")),
+		}},
+	}
+	badKey := api.Cipher{
+		ID:   "bad-key-1",
+		Key:  encryptType2ForTest(t, itemKey, rawItemKey), // wrong wrapping key
+		Name: encryptType2ForTest(t, itemKey, []byte("unreadable")),
+	}
+
+	got := decryptCiphers(userKey, []api.Cipher{legacy, perCipher, badKey})
+	if len(got) != 2 {
+		t.Fatalf("got %d items, want 2: %+v", len(got), got)
+	}
+	if got[0].Name != "legacy.example.com" || got[0].Notes != "legacy-note" {
+		t.Fatalf("legacy mismatch: %+v", got[0])
+	}
+	if got[1].Name != "grafana.tai.deeepseek.net" ||
+		got[1].Username != "admin" ||
+		got[1].Password != "s3cr3t" ||
+		got[1].URI != "https://grafana.tai.deeepseek.net" ||
+		got[1].Notes != "modern-note" ||
+		len(got[1].Fields) != 1 || got[1].Fields[0].Name != "token" || got[1].Fields[0].Value != "tok-123" {
+		t.Fatalf("per-cipher mismatch: %+v", got[1])
 	}
 }

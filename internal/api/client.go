@@ -54,6 +54,7 @@ type Cipher struct {
 	ID             string `json:"id"`
 	OrganizationID string `json:"organizationId"` // "" for personal items
 	Type           int    `json:"type"`           // 1 login, 2 note, 3 card, 4 identity
+	Key            string `json:"key"`            // optional per-cipher symmetric key (encrypted with user key)
 	Name           string `json:"name"`           // encrypted
 	Notes          string `json:"notes"`          // encrypted
 	Login          *struct {

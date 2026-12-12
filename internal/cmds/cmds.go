@@ -47,7 +47,7 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.3.2"
+const Version = "vws 0.3.3"
 
 // readHiddenInput reads a secret from the terminal without echo, or a single
 // line from stdin when not attached to a TTY (e.g. pipes or Mintty).
@@ -364,9 +364,13 @@ func decryptVault(key *bwcrypto.SymmetricKey) ([]plainItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decryptCiphers(key, sr.Ciphers), nil
+}
+
+func decryptCiphers(key *bwcrypto.SymmetricKey, ciphers []api.Cipher) []plainItem {
 	var items []plainItem
 	skipped := 0
-	for _, ci := range sr.Ciphers {
+	for _, ci := range ciphers {
 		it := plainItem{IsOrg: ci.OrganizationID != ""}
 		if it.IsOrg {
 			// Org items use per-org keys we don't have (RSA chain); keep the
@@ -375,8 +379,23 @@ func decryptVault(key *bwcrypto.SymmetricKey) ([]plainItem, error) {
 			items = append(items, it)
 			continue
 		}
+		itemKey := key
+		if ci.Key != "" {
+			rawItemKey, err := key.Decrypt(ci.Key)
+			if err != nil {
+				skipped++
+				fmt.Fprintf(os.Stderr, "vws: skipping undecryptable item %s (cipher key: %v)\n", ci.ID, err)
+				continue
+			}
+			itemKey, err = bwcrypto.NewSymmetricKey(rawItemKey)
+			if err != nil {
+				skipped++
+				fmt.Fprintf(os.Stderr, "vws: skipping undecryptable item %s (cipher key: %v)\n", ci.ID, err)
+				continue
+			}
+		}
 		var err error
-		if it.Name, err = key.DecryptString(ci.Name); err != nil {
+		if it.Name, err = itemKey.DecryptString(ci.Name); err != nil {
 			// Undecryptable items are usually import-damaged vault entries;
 			// skip them rather than aborting the whole listing.
 			skipped++
@@ -385,17 +404,17 @@ func decryptVault(key *bwcrypto.SymmetricKey) ([]plainItem, error) {
 		}
 		if ci.Login != nil {
 			// Damaged subfields degrade to empty rather than aborting.
-			it.Username, _ = key.DecryptString(ci.Login.Username)
-			it.Password, _ = key.DecryptString(ci.Login.Password)
+			it.Username, _ = itemKey.DecryptString(ci.Login.Username)
+			it.Password, _ = itemKey.DecryptString(ci.Login.Password)
 			if len(ci.Login.Uris) > 0 {
-				it.URI, _ = key.DecryptString(ci.Login.Uris[0].Uri)
+				it.URI, _ = itemKey.DecryptString(ci.Login.Uris[0].Uri)
 			}
 			it.TOTP = ci.Login.TOTP
 		}
-		it.Notes, _ = key.DecryptString(ci.Notes)
+		it.Notes, _ = itemKey.DecryptString(ci.Notes)
 		for _, f := range ci.Fields {
-			fn, errName := key.DecryptString(f.Name)
-			fv, _ := key.DecryptString(f.Value)
+			fn, errName := itemKey.DecryptString(f.Name)
+			fv, _ := itemKey.DecryptString(f.Value)
 			if errName != nil || fn == "" {
 				continue
 			}
@@ -406,7 +425,7 @@ func decryptVault(key *bwcrypto.SymmetricKey) ([]plainItem, error) {
 	if skipped > 0 {
 		fmt.Fprintf(os.Stderr, "vws: %d undecryptable item(s) skipped (likely import-damaged)\n", skipped)
 	}
-	return items, nil
+	return items
 }
 
 // List prints all decryptable item names.
