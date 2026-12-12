@@ -100,12 +100,29 @@ func New(baseURL string, allowInsecureHTTP bool) (*Client, error) {
 	if strings.HasPrefix(u, "http://") && !allowInsecureHTTP {
 		return nil, fmt.Errorf("insecure http:// server rejected (use --allow-insecure-http to override)")
 	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("invalid server URL %q", baseURL)
+	}
+	expectedHost := parsed.Host
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{Timeout: timeoutConnect}).DialContext
 	return &Client{
 		BaseURL: u,
 		http: &http.Client{
-			Timeout: timeoutTotal,
-			Transport: &http.Transport{
-				DialContext: (&net.Dialer{Timeout: timeoutConnect}).DialContext,
+			Timeout:   timeoutTotal,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if !allowInsecureHTTP && req.URL.Scheme != "https" {
+					return fmt.Errorf("refusing redirect to insecure URL %s", req.URL.Scheme+"://"+req.URL.Host)
+				}
+				if !strings.EqualFold(req.URL.Host, expectedHost) {
+					return fmt.Errorf("refusing cross-host redirect to %s", req.URL.Host)
+				}
+				return nil
 			},
 		},
 	}, nil
@@ -151,6 +168,9 @@ func (c *Client) token(form url.Values) (*TokenResponse, error) {
 	body, err := readBounded(resp)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: token endpoint returned %s: %s", ErrInvalidCredentials, resp.Status, snippet(body))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("token endpoint returned %s: %s", resp.Status, snippet(body))
@@ -230,8 +250,19 @@ func (c *Client) Sync() (*SyncResponse, error) {
 // refresh or re-login).
 var ErrUnauthorized = fmt.Errorf("unauthorized (token expired or revoked)")
 
+// ErrInvalidCredentials signals the token endpoint rejected client_id/secret
+// or refresh_token (HTTP 400/401).
+var ErrInvalidCredentials = fmt.Errorf("invalid credentials")
+
 func readBounded(resp *http.Response) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxBodyBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBodyBytes)
+	}
+	return b, nil
 }
 
 // Never include more than 4 KiB of an error body in an error message.

@@ -1,5 +1,6 @@
 # Binaries
 *.exe
+*.old
 /vws
 
 # Test artifacts

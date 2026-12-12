@@ -35,25 +35,25 @@ type ghRelease struct {
 	Assets  []ghAsset `json:"assets"`
 }
 
-// resolveGithubToken finds a GitHub token: --token flag > GITHUB_TOKEN /
-// VWS_GITHUB_TOKEN env > `gh auth token`. The repo is private, so a token is
-// mandatory.
-func resolveGithubToken(flagToken string) (string, error) {
+// resolveGithubToken optionally finds a GitHub token: --token flag >
+// VWS_GITHUB_TOKEN / GITHUB_TOKEN env > `gh auth token`. For public repos a
+// token is optional (supplying one avoids GitHub's anonymous rate limit).
+func resolveGithubToken(flagToken string) string {
 	if flagToken != "" {
-		return flagToken, nil
+		return flagToken
 	}
 	for _, k := range []string{"VWS_GITHUB_TOKEN", "GITHUB_TOKEN"} {
 		if v := os.Getenv(k); v != "" {
-			return v, nil
+			return v
 		}
 	}
 	out, err := exec.Command("gh", "auth", "token").Output()
 	if err == nil {
 		if t := strings.TrimSpace(string(out)); t != "" {
-			return t, nil
+			return t
 		}
 	}
-	return "", fmt.Errorf("GitHub token 未找到：私有仓库需要认证。请安装并登录 gh CLI，或设置 GITHUB_TOKEN 环境变量")
+	return ""
 }
 
 func ghAPI(url, token string, out any) error {
@@ -61,7 +61,9 @@ func ghAPI(url, token string, out any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "vws-upgrade")
 	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
@@ -85,7 +87,9 @@ func ghDownloadAsset(a ghAsset, token string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "vws-upgrade")
 	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(req)
@@ -157,10 +161,7 @@ func Upgrade(args []string) error {
 		return err
 	}
 
-	token, err := resolveGithubToken(*tokenFlag)
-	if err != nil {
-		return err
-	}
+	token := resolveGithubToken(*tokenFlag)
 
 	// Locate the release.
 	var rel ghRelease

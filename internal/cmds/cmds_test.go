@@ -1,15 +1,20 @@
 package cmds
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"vws/internal/api"
+	"vws/internal/store"
 )
 
 func mkItem(name, user string) plainItem {
 	return plainItem{Name: name, Username: user, Password: "pw-" + user}
 }
 
-// fixture mirrors the real vault's shape: URL-named items with several
+// fixture mirrors a typical vault's shape: URL-named items with several
 // accounts, plain multi-account names, and unique names.
 func fixture() []plainItem {
 	return []plainItem{
@@ -29,11 +34,11 @@ func fixture() []plainItem {
 func TestSelectItem(t *testing.T) {
 	items := fixture()
 	tests := []struct {
-		name    string
-		sel     string
-		fbUser  string
+		name     string
+		sel      string
+		fbUser   string
 		wantUser string
-		wantErr string
+		wantErr  string
 	}{
 		// Literal matches win, colons and all.
 		{"unique literal", "cloud.example.com", "", "alice@example.com", ""},
@@ -86,14 +91,119 @@ func TestSelectItem(t *testing.T) {
 func TestEnvName(t *testing.T) {
 	cases := map[[2]string]string{
 		{"cloud.example.com", "password"}: "CLOUD_EXAMPLE_COM_PASSWORD",
-		{"api.example.com", "uri"}: "API_EXAMPLE_COM_URI",
-		{"site", "username"}:         "SITE_USERNAME",
-		{"http://h:1", "password"}:   "HTTP___H_1_PASSWORD",
-		{"a b", "c d"}:               "A_B_C_D",
+		{"api.example.com", "uri"}:        "API_EXAMPLE_COM_URI",
+		{"site", "username"}:              "SITE_USERNAME",
+		{"http://h:1", "password"}:        "HTTP___H_1_PASSWORD",
+		{"a b", "c d"}:                    "A_B_C_D",
 	}
 	for in, want := range cases {
 		if got := envName(in[0], in[1]); got != want {
 			t.Errorf("envName(%q,%q) = %q, want %q", in[0], in[1], got, want)
 		}
+	}
+}
+
+func TestRenewTokenWith(t *testing.T) {
+	t.Run("no refresh token falls back to client_credentials", func(t *testing.T) {
+		var gotGrant, gotID, gotSecret string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			gotGrant = r.FormValue("grant_type")
+			gotID = r.FormValue("client_id")
+			gotSecret = r.FormValue("client_secret")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"fresh-tok","token_type":"Bearer","expires_in":3600}`))
+		}))
+		defer srv.Close()
+
+		c, err := api.New(srv.URL, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := renewTokenWith(c, "user.123", &store.Tokens{AccessToken: "old"}, "sec-xyz")
+		if err != nil {
+			t.Fatalf("renewTokenWith failed: %v", err)
+		}
+		if tr.AccessToken != "fresh-tok" {
+			t.Fatalf("access_token = %q, want fresh-tok", tr.AccessToken)
+		}
+		if gotGrant != "client_credentials" || gotID != "user.123" || gotSecret != "sec-xyz" {
+			t.Fatalf("unexpected form: grant=%q id=%q secret=%q", gotGrant, gotID, gotSecret)
+		}
+	})
+
+	t.Run("failed refresh token falls back to client_credentials", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			_ = r.ParseForm()
+			if r.FormValue("grant_type") == "refresh_token" {
+				http.Error(w, "invalid_grant", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"relogin-tok"}`))
+		}))
+		defer srv.Close()
+
+		c, err := api.New(srv.URL, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := renewTokenWith(c, "user.123", &store.Tokens{RefreshToken: "stale-rt"}, "sec-xyz")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if tr.AccessToken != "relogin-tok" || calls != 2 {
+			t.Fatalf("token=%q calls=%d, want relogin-tok and 2 calls", tr.AccessToken, calls)
+		}
+	})
+
+	t.Run("no saved credentials returns actionable error", func(t *testing.T) {
+		c, err := api.New("http://127.0.0.1:1", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = renewTokenWith(c, "", nil, "")
+		if err == nil || !strings.Contains(err.Error(), "vws login") {
+			t.Fatalf("expected error mentioning vws login, got %v", err)
+		}
+	})
+}
+
+func TestReorderFlagsStopsAtDoubleDash(t *testing.T) {
+	in := []string{"item1", "--username", "alice", "--", "cmd", "--flag", "val"}
+	got := reorderFlags(in, map[string]bool{"username": true})
+	want := []string{"--username", "alice", "item1", "--", "cmd", "--flag", "val"}
+	if len(got) != len(want) {
+		t.Fatalf("len=%d want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d]=%q want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestPreloginKdf(t *testing.T) {
+	mem, par := 64, 4
+	argon := preloginKdf(&api.PreloginResponse{
+		KdfAlias:       1,
+		KdfIterations:  0,
+		KdfMemory:      &mem,
+		KdfParallelism: &par,
+	})
+	if argon.Type != 1 || argon.Iterations != 3 || argon.MemoryMiB != 64 || argon.Parallelism != 4 {
+		t.Fatalf("unexpected argon2id kdf: %+v", argon)
+	}
+
+	pbkdf := preloginKdf(&api.PreloginResponse{
+		KdfTypeRaw:    0,
+		KdfIterations: 600000,
+	})
+	if pbkdf.Type != 0 || pbkdf.Iterations != 600000 {
+		t.Fatalf("unexpected pbkdf2 kdf: %+v", pbkdf)
 	}
 }

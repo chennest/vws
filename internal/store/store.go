@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/zalando/go-keyring"
 
@@ -25,10 +26,11 @@ const (
 
 // Config is the non-secret persisted state.
 type Config struct {
-	Server   string             `json:"server"`
-	ClientID string             `json:"client_id"`
-	Email    string             `json:"email"`
-	Kdf      bwcrypto.KdfParams `json:"kdf"`
+	Server            string             `json:"server"`
+	ClientID          string             `json:"client_id"`
+	Email             string             `json:"email"`
+	Kdf               bwcrypto.KdfParams `json:"kdf"`
+	AllowInsecureHTTP bool               `json:"allow_insecure_http,omitempty"`
 }
 
 // Tokens is the cached OAuth2 session, persisted in the keyring as JSON.
@@ -69,6 +71,39 @@ func LoadConfig() (*Config, error) {
 	return &c, nil
 }
 
+func writeFileAtomic(dir, name string, data []byte) error {
+	f, err := os.CreateTemp(dir, "."+name+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() { _ = os.Remove(tmp) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	dst := filepath.Join(dir, name)
+	var renameErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if renameErr = os.Rename(tmp, dst); renameErr == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+	}
+	cleanup()
+	return renameErr
+}
+
 // SaveConfig writes the config file atomically with owner-only permissions.
 func SaveConfig(c *Config) error {
 	dir, err := configDir()
@@ -79,11 +114,7 @@ func SaveConfig(c *Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, ".config.json.tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, "config.json"))
+	return writeFileAtomic(dir, "config.json", data)
 }
 
 func keyringGet(user string) (string, error) {
@@ -167,11 +198,7 @@ func SaveSyncCache(sr *api.SyncResponse) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, ".sync.json.tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, "sync.json"))
+	return writeFileAtomic(dir, "sync.json", data)
 }
 
 func LoadSyncCache() (*api.SyncResponse, error) {
@@ -193,16 +220,46 @@ func LoadSyncCache() (*api.SyncResponse, error) {
 	return &sr, nil
 }
 
-// Wipe removes every stored secret (logout).
-func Wipe() error {
-	for _, e := range []string{entryClientSecret, entryTokens, entryUserKey} {
-		if err := keyringDelete(e); err != nil {
-			return err
-		}
-	}
+// DeleteSyncCache removes the cached vault snapshot if present.
+func DeleteSyncCache() error {
 	dir, err := configDir()
 	if err != nil {
 		return err
 	}
-	return os.Remove(filepath.Join(dir, "sync.json"))
+	err = os.Remove(filepath.Join(dir, "sync.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// DeleteConfig removes config.json if present.
+func DeleteConfig() error {
+	dir, err := configDir()
+	if err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(dir, "config.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// Wipe removes every stored secret and config (logout).
+// Attempts every deletion even if an earlier one fails.
+func Wipe() error {
+	var errs []error
+	for _, e := range []string{entryClientSecret, entryTokens, entryUserKey} {
+		if err := keyringDelete(e); err != nil {
+			errs = append(errs, fmt.Errorf("keyring %s: %w", e, err))
+		}
+	}
+	if err := DeleteSyncCache(); err != nil {
+		errs = append(errs, fmt.Errorf("sync cache: %w", err))
+	}
+	if err := DeleteConfig(); err != nil {
+		errs = append(errs, fmt.Errorf("config: %w", err))
+	}
+	return errors.Join(errs...)
 }

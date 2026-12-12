@@ -32,7 +32,7 @@ into a dedicated directory — unpacking in place would overwrite them.
 ```bash
 # Linux / macOS
 mkdir -p vws-dist && cd vws-dist
-gh release download -R <owner>/vws -p "vws-linux-amd64.tar.gz" -p checksums.txt
+gh release download -R chennest/vws -p "vws-linux-amd64.tar.gz" -p checksums.txt
 sha256sum -c checksums.txt --ignore-missing
 tar xzf vws-linux-amd64.tar.gz
 ./vws-linux-amd64 install         # → ~/.local/bin/vws
@@ -41,7 +41,7 @@ tar xzf vws-linux-amd64.tar.gz
 ```powershell
 # Windows (PowerShell) — verify the hash against checksums.txt before running
 New-Item -ItemType Directory -Force vws-dist | Out-Null
-gh release download -R <owner>/vws -p "vws-windows-amd64.zip" -p checksums.txt -D vws-dist
+gh release download -R chennest/vws -p "vws-windows-amd64.zip" -p checksums.txt -D vws-dist
 (Select-String -Path vws-dist\checksums.txt -Pattern 'windows-amd64').Line
 Get-FileHash vws-dist\vws-windows-amd64.zip -Algorithm SHA256   # hashes must match
 Expand-Archive vws-dist\vws-windows-amd64.zip -DestinationPath vws-dist
@@ -50,9 +50,10 @@ Expand-Archive vws-dist\vws-windows-amd64.zip -DestinationPath vws-dist
 
 Assets: `vws-windows-amd64.zip`, `vws-linux-amd64.tar.gz`,
 `vws-linux-arm64.tar.gz`, `vws-darwin-amd64.tar.gz`,
-`vws-darwin-arm64.tar.gz` (plus `checksums.txt`). On a private repo
-`gh release download` needs `gh auth login` or `GITHUB_TOKEN` — there is no
-anonymous download URL.
+`vws-darwin-arm64.tar.gz` (plus `checksums.txt`). The repository is public, so
+the assets can also be fetched anonymously from the Releases page (or with
+`curl -LO https://github.com/chennest/vws/releases/latest/download/<asset>`);
+`gh` is only a convenience.
 
 ### 1.2 From source
 
@@ -85,7 +86,7 @@ A release archive bundles only the binary and the two READMEs; `.agents/` is not
 in it. Installing the skill therefore needs a checkout to copy from:
 
 ```bash
-gh repo clone <owner>/vws      # or: git clone <url> vws
+git clone https://github.com/chennest/vws.git
 cd vws
 ```
 
@@ -132,12 +133,12 @@ vws skill list      # lists each target/scope and, for vws, ← <abs source path
 An agent ecosystem picks the new directory up on its next start; some watch the
 skills directory and see it live.
 
-## 3. Connect the vault: API key → login → sync → unlock
+## 3. Connect the vault: API key → login → unlock
 
-The order is `login → sync → unlock`. `unlock` needs the account email as the
-KDF salt and `login` does not store it — `sync` fetches it. Running `unlock`
-first fails with `email unknown; run 'vws sync' once first`, before it even
-prompts for a password.
+Two commands, once per machine: `login` stores the server and API key,
+`unlock` derives the vault key. `unlock` syncs on its own — that is where it
+learns the account email used as the KDF salt — so no separate `sync` is needed
+the first time.
 
 ### 3.1 Create an API key
 
@@ -157,20 +158,13 @@ vws login --server https://vault.example.com --client-id user.6a1c…
 ```
 
 `--client-secret` accepts the secret inline for automation, but it then lands in
-shell history and the process argument list; prefer the prompt. For a plain
-`http://` server, add `--allow-insecure-http`.
+shell history and the process argument list; prefer the prompt. When stdin is
+not a terminal (pipes, Git Bash/Mintty), the secret is read as one line from
+stdin. For a plain `http://` server, add `--allow-insecure-http`; the choice is
+remembered in the config, and redirects to `http://` or to another host are
+always refused.
 
-### 3.3 `sync` — before `unlock`
-
-```bash
-vws sync
-# Synced <N> items (<N> personal, <M> organization — org items need org keys, not yet supported).
-```
-
-Beyond refreshing the encrypted cache, this is what writes the account email
-into the local config.
-
-### 3.4 `unlock`
+### 3.3 `unlock`
 
 ```bash
 vws unlock
@@ -178,7 +172,11 @@ vws unlock
 # Vault unlocked; keys stored in OS keyring.
 ```
 
-### 3.5 Verify
+`unlock` fetches the vault, records the account email, and re-reads the KDF
+parameters from the server every time, so a KDF or email change in the web vault
+never leaves you stuck with stale local parameters.
+
+### 3.4 Verify
 
 ```bash
 vws list        # item names, one per line
@@ -187,12 +185,27 @@ vws list        # item names, one per line
 If this prints `vault locked`, the user key is not in the keyring — `login` and
 `sync` do not decrypt anything, only `unlock` does.
 
+### 3.5 Coming back after a long break
+
+Nothing has to be re-entered. When the cached access token has expired, `sync`
+and `unlock` renew it on their own — first with the refresh token, then with the
+saved `client_id` + `client_secret`:
+
+```bash
+vws sync
+# Synced <N> items (<N> personal, <M> organization — org items need org keys, not yet supported).
+```
+
+A bare `vws login` (no flags) also works: it reuses the saved server, client id,
+and secret. Only if the API key was rotated in the web vault does it ask for the
+new secret (or, outside a terminal, tell you to pass `--client-secret`).
+
 ### 3.6 Locking again
 
 `vws lock` drops only the derived user key: the API key and cached tokens stay,
 so the next unlock needs the master password and nothing else. `vws logout`
-wipes all three keyring entries plus the config directory, taking you back to
-step 3.1.
+wipes all three keyring entries plus `config.json` and the sync cache, taking you
+back to step 3.1 (with `--server` / `--client-id` again).
 
 ## 4. Inject secrets into a process
 
@@ -209,14 +222,14 @@ to confirm naming before wiring a script.
 
 ```bash
 vws run "GitHub" -- python deploy.py
-vws run "GitHub" "Vultr" -- ./run.sh --verbose
+vws run "GitHub" "Cloudflare" -- ./run.sh --verbose
 ```
 
 Everything after `--` is executed verbatim; `vws` puts the item's fields into the
 child environment and waits for it. Child environment handling:
 
-- every inherited `VWS_*` variable is stripped first, so nothing from an outer
-  `vws run` leaks inward
+- every inherited `VWS_*` variable (any letter case) is stripped first, so
+  nothing from an outer `vws run` leaks inward
 - the selected items' fields are appended after that
 
 ### 4.3 Variable naming
@@ -225,7 +238,7 @@ The rule is: uppercase, keep `A–Z`/`0–9`, and every other character becomes 
 `_` (one per character, no collapsing).
 
 ```text
-item "cloud.example.com"                          → CLOUD_EXAMPLE_COM_*
+item "cloud.example.com"                     → CLOUD_EXAMPLE_COM_*
   username        → CLOUD_EXAMPLE_COM_USERNAME
   password        → CLOUD_EXAMPLE_COM_PASSWORD
   uri             → CLOUD_EXAMPLE_COM_URI
@@ -277,7 +290,7 @@ custom field name.
 - `vws lock` before running code you do not trust — while unlocked, any process
   running as your OS user can read the key from the keyring
 - a leaked `client_secret` means: revoke the API key in the web vault, generate a
-  new one, then `vws logout && vws login` again
+  new one, then `vws logout && vws login --server … --client-id …` again
 
 ## 5. Updating
 
@@ -286,7 +299,7 @@ custom field name.
 ```bash
 vws upgrade                    # latest release, sha256-verified
 vws upgrade --version vX.Y.Z   # pin a version
-vws upgrade --token <pat>      # when gh is not authenticated
+vws upgrade --token <pat>      # optional: avoids GitHub's anonymous API rate limit
 ```
 
 It downloads the matching artifact, verifies it against `checksums.txt`, replaces
@@ -319,11 +332,11 @@ Push `v*` tag → GitHub Actions runs vet/test/build → five platform artifacts
 
 | command | what it does | needs vault unlocked |
 |---------|--------------|----------------------|
-| `vws login` | store server URL + API key (client id/secret) | no |
-| `vws sync` | refresh the encrypted vault cache; records the account email | no |
-| `vws unlock` | derive the user key from the master password into the keyring | no |
+| `vws login` | store server URL + API key; bare `vws login` reuses the saved ones | no |
+| `vws sync` | refresh the encrypted vault cache; renews an expired token by itself | no |
+| `vws unlock` | sync, then derive the user key from the master password into the keyring | no |
 | `vws lock` | drop the derived user key | — |
-| `vws logout` | wipe every keyring entry and the config directory | — |
+| `vws logout` | wipe every keyring entry, `config.json`, and the sync cache | — |
 | `vws list` | list item names | yes |
 | `vws get` | print one field of one item | yes |
 | `vws run` | run a command with an item's fields as environment variables | yes |
@@ -336,9 +349,9 @@ Push `v*` tag → GitHub Actions runs vet/test/build → five platform artifacts
 
 | command | flag | default | meaning |
 |---------|------|---------|---------|
-| `login` | `--server` | — | Vaultwarden URL, `https://…` |
-| | `--client-id` | — | API key client id (`user.…`) |
-| | `--client-secret` | prompt | client secret; omit to be prompted |
+| `login` | `--server` | saved config | Vaultwarden URL, `https://…` |
+| | `--client-id` | saved config | API key client id (`user.…`); required when switching `--server` |
+| | `--client-secret` | keyring, else prompt | client secret; omit to reuse the saved one or be prompted |
 | | `--allow-insecure-http` | `false` | permit a plain `http://` server |
 | `unlock` | `--password` | prompt | master password; omit to be prompted |
 | `get` | `--field` | `password` | `password`/`username`/`uri`/`notes`/`totp`/custom field |
@@ -349,11 +362,12 @@ Push `v*` tag → GitHub Actions runs vet/test/build → five platform artifacts
 | | `--scope` | `global` | `global,project` (comma-separated) |
 | | `--name` | from `SKILL.md` / dir name | skill name |
 | `upgrade` | `--version` | latest | target tag, `vX.Y.Z` |
-| | `--token` | `GITHUB_TOKEN` / `gh auth token` | GitHub token for the API call |
+| | `--token` | `GITHUB_TOKEN` / `gh auth token` / anonymous | optional GitHub token for the API call |
 | `install` | `--dir` | `~/.local/bin` | install directory |
 
-Flags may appear before or after positional arguments. Running `vws` with no
-arguments prints the usage summary.
+Flags may appear before or after positional arguments; everything after `--` is
+passed through untouched. Running `vws` with no arguments prints the usage
+summary.
 
 ### 6.2 State model
 
@@ -364,25 +378,35 @@ arguments prints the usage summary.
 | unlocked | present | `list`/`get`/`run` |
 | `vws lock` | deleted | back to locked; API key and tokens kept |
 | `vws logout` | deleted | everything gone, back to step 3.1 |
+| `login` with another server / client id | deleted | previous account's key, email, KDF, and cache cleared; `unlock` again |
 
 ### 6.3 Errors worth knowing
 
 | message | cause |
 |---------|-------|
-| `vault locked; run 'vws unlock' first` | logged in but no user key — step 3.4 |
-| `--server and --client-id are required` | `login` is not a status query; it always needs its arguments |
-| `email unknown; run 'vws sync' once first` | `unlock` before `sync` on a fresh machine |
-| `decrypt user key (wrong password? KDF mismatch?)` | wrong master password, or KDF params drifted from the server |
+| `vault locked; run 'vws unlock' first` | logged in but no user key — step 3.3 |
+| `not logged in; run 'vws login' first` | no config (never logged in, or after `logout`) — step 3.2 |
+| `--server and --client-id are required` | first login on this machine; afterwards a bare `vws login` is enough |
+| `--client-id is required when switching --server` | the old server's client id is never sent to a new server |
+| `saved client secret was rejected; …` | API key rotated in the web vault — enter the new secret, or pass `--client-secret` |
+| `auto re-login with saved API key failed` | token expired and the saved API key was rejected too — `vws login` again |
+| `read … from keyring: …` | the OS keyring itself failed (no Secret Service, locked Keychain) — not an expired login |
+| `refusing redirect to insecure URL` / `refusing cross-host redirect` | the server or its reverse proxy redirects to `http://` or another host |
+| `decrypt user key (wrong password? KDF mismatch?)` | wrong master password (KDF params are re-read from the server on every unlock) |
 | `environment variable collision(s) after normalization` | two selected items map to one variable name |
 | `skill source not found` | the directory recorded in `.vws-source.json` moved |
 
 ## Design
 
 - **Auth** — Bitwarden OAuth2 client credentials (generate an API key in the web
-  vault under Settings → Security → API Key). Tokens refresh automatically on
-  401. The client secret, tokens, and the decrypted user key live in the **OS
-  keyring** (Windows Credential Manager / Keychain / Secret Service); the on-disk
-  vault cache stays encrypted.
+  vault under Settings → Security → API Key). On a 401 the token is renewed
+  automatically: refresh token first, then a fresh client-credentials grant with
+  the saved API key. The client secret, tokens, and the decrypted user key live
+  in the **OS keyring** (Windows Credential Manager / Keychain / Secret Service);
+  the on-disk vault cache stays encrypted.
+- **Transport** — `https://` only unless `--allow-insecure-http` was given at
+  login; redirects to `http://` or to another host are refused so a bearer token
+  or client secret is never forwarded; `HTTPS_PROXY` is honored.
 - **Crypto** — the standard Bitwarden chain: PBKDF2/Argon2id KDF (salt = email;
   Argon2 pre-hashes the password with SHA-256) → HKDF-Expand("enc"/"mac")
   stretch → AES-256-CBC + HMAC-SHA256 for `2.<iv>|<ct>|<mac>` protected strings.
@@ -404,8 +428,8 @@ arguments prints the usage summary.
 - Import-damaged vault items are skipped with a warning rather than aborting the
   whole command.
 - Read-only: no create/update of vault items.
-- KDF parameters come from local config, falling back to
-  `/identity/accounts/prelogin`.
+- KDF parameters are re-read from `/identity/accounts/prelogin` on every
+  `unlock`; the cached copy in `config.json` is only a fallback.
 
 ## Build & test
 

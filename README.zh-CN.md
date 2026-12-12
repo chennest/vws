@@ -27,7 +27,7 @@ API Key 认证、`run` 式注入、磁盘无明文。
 ```bash
 # Linux / macOS
 mkdir -p vws-dist && cd vws-dist
-gh release download -R <owner>/vws -p "vws-linux-amd64.tar.gz" -p checksums.txt
+gh release download -R chennest/vws -p "vws-linux-amd64.tar.gz" -p checksums.txt
 sha256sum -c checksums.txt --ignore-missing
 tar xzf vws-linux-amd64.tar.gz
 ./vws-linux-amd64 install         # → ~/.local/bin/vws
@@ -36,7 +36,7 @@ tar xzf vws-linux-amd64.tar.gz
 ```powershell
 # Windows（PowerShell）—— 执行前先比对 checksums.txt 里的 sha256
 New-Item -ItemType Directory -Force vws-dist | Out-Null
-gh release download -R <owner>/vws -p "vws-windows-amd64.zip" -p checksums.txt -D vws-dist
+gh release download -R chennest/vws -p "vws-windows-amd64.zip" -p checksums.txt -D vws-dist
 (Select-String -Path vws-dist\checksums.txt -Pattern 'windows-amd64').Line
 Get-FileHash vws-dist\vws-windows-amd64.zip -Algorithm SHA256   # 两个哈希必须一致
 Expand-Archive vws-dist\vws-windows-amd64.zip -DestinationPath vws-dist
@@ -45,8 +45,9 @@ Expand-Archive vws-dist\vws-windows-amd64.zip -DestinationPath vws-dist
 
 产物清单：`vws-windows-amd64.zip`、`vws-linux-amd64.tar.gz`、
 `vws-linux-arm64.tar.gz`、`vws-darwin-amd64.tar.gz`、`vws-darwin-arm64.tar.gz`
-（外加 `checksums.txt`）。私有仓库下 `gh release download` 需要 `gh auth login`
-或 `GITHUB_TOKEN`，没有匿名下载地址。
+（外加 `checksums.txt`）。仓库是公开的，也可以直接从 Releases 页面匿名下载
+（或 `curl -LO https://github.com/chennest/vws/releases/latest/download/<产物名>`），
+`gh` 只是顺手。
 
 ### 1.2 从源码构建
 
@@ -77,7 +78,7 @@ release 压缩包只包含二进制和两份 README，**不含 `.agents/`**。�
 仓库副本作为源：
 
 ```bash
-gh repo clone <owner>/vws      # 或：git clone <url> vws
+git clone https://github.com/chennest/vws.git
 cd vws
 ```
 
@@ -124,9 +125,8 @@ agent 生态在下次启动时加载新目录；有些实现会监听技能目�
 
 ## 3. 获取密钥并登录，然后 unlock
 
-顺序是 `login → sync → unlock`。`unlock` 需要账号邮箱作 KDF salt，而 `login` 不写邮箱，
-由 `sync` 取回。全新机器上先 `unlock` 会直接报
-`email unknown; run 'vws sync' once first`，连密码提示都到不了。
+每台机器只要两条命令：`login` 存服务地址和 API Key，`unlock` 派生库密钥。
+`unlock` 自己会先 sync，并在这一步拿到作 KDF salt 的账号邮箱，所以首次不需要单独跑 `sync`。
 
 ### 3.1 生成 API Key
 
@@ -146,18 +146,11 @@ vws login --server https://vault.example.com --client-id user.6a1c…
 ```
 
 `--client-secret` 可以内联传 secret 用于自动化，但那样会留在 shell 历史和进程参数里，
-优先用交互提示。服务端是明文 `http://` 时需加 `--allow-insecure-http`。
+优先用交互提示。stdin 不是终端时（管道、Git Bash/Mintty）会从 stdin 读一行作为 secret。
+服务端是明文 `http://` 时需加 `--allow-insecure-http`，这个选择会记进 config；
+跳转到 `http://` 或别的域名一律拒绝。
 
-### 3.3 `sync` —— 必须在 `unlock` 之前
-
-```bash
-vws sync
-# Synced <N> items (<N> personal, <M> organization — org items need org keys, not yet supported).
-```
-
-除了刷新加密缓存，这一步才把账号邮箱写进本地 config。
-
-### 3.4 `unlock`
+### 3.3 `unlock`
 
 ```bash
 vws unlock
@@ -165,7 +158,10 @@ vws unlock
 # Vault unlocked; keys stored in OS keyring.
 ```
 
-### 3.5 验证
+`unlock` 会拉取库、记下账号邮箱，并且每次都从服务端重新取 KDF 参数——网页端改过
+KDF 或邮箱也不会被本地旧参数卡死。
+
+### 3.4 验证
 
 ```bash
 vws list        # 每行一个条目名
@@ -174,10 +170,24 @@ vws list        # 每行一个条目名
 如果输出 `vault locked`，说明用户密钥还不在 keyring 里——`login` 和 `sync` 都不做解密，
 只有 `unlock` 会。
 
+### 3.5 很久没用之后
+
+什么都不用重新输。缓存的 access token 过期后，`sync` 和 `unlock` 会自己续期——先试
+refresh token，再用已存的 `client_id` + `client_secret` 重新换：
+
+```bash
+vws sync
+# Synced <N> items (<N> personal, <M> organization — org items need org keys, not yet supported).
+```
+
+不带参数的 `vws login` 也可以：直接复用已存的服务地址、client id 和 secret。只有网页端
+轮换过 API Key 时才会让你输新 secret（非终端环境下会提示改用 `--client-secret`）。
+
 ### 3.6 重新上锁
 
 `vws lock` 只删派生出的用户密钥，API Key 和缓存 token 都保留，下次 `unlock` 只需要
-主密码。`vws logout` 则清掉三个 keyring 条目加配置目录，回到 3.1。
+主密码。`vws logout` 则清掉三个 keyring 条目加 `config.json` 和 sync 缓存，回到 3.1
+（需要重新带 `--server` / `--client-id` 登录）。
 
 ## 4. 给进程注入环境变量
 
@@ -193,12 +203,12 @@ vws run "GitHub" --info
 
 ```bash
 vws run "GitHub" -- python deploy.py
-vws run "GitHub" "Vultr" -- ./run.sh --verbose
+vws run "GitHub" "Cloudflare" -- ./run.sh --verbose
 ```
 
 `--` 之后原样执行；`vws` 把条目字段放进子进程环境后等待其结束。子进程环境处理：
 
-- 先剥离继承来的所有 `VWS_*` 变量，外层 `vws run` 的东西不会漏进来
+- 先剥离继承来的所有 `VWS_*` 变量（不分大小写），外层 `vws run` 的东西不会漏进来
 - 再追加所选条目的字段
 
 ### 4.3 变量命名
@@ -206,7 +216,7 @@ vws run "GitHub" "Vultr" -- ./run.sh --verbose
 规则：转大写，保留 `A–Z`/`0–9`，其余每个字符都变成一个 `_`（一个字符换一个，不合并）。
 
 ```text
-条目 "cloud.example.com"                          → CLOUD_EXAMPLE_COM_*
+条目 "cloud.example.com"                     → CLOUD_EXAMPLE_COM_*
   username        → CLOUD_EXAMPLE_COM_USERNAME
   password        → CLOUD_EXAMPLE_COM_PASSWORD
   uri             → CLOUD_EXAMPLE_COM_URI
@@ -251,7 +261,7 @@ vws get "GitHub" --field "api-key"         # 自定义字段名
 
 - 交给 agent 的永远是**条目名**，不是值：`vws run` 让明文不进对话记录
 - 准备跑不可信代码前先 `vws lock`——解锁期间，同 OS 用户的任何进程都能从 keyring 读到密钥
-- `client_secret` 一旦泄露：网页库吊销该 API Key、重新生成，再 `vws logout && vws login`
+- `client_secret` 一旦泄露：网页库吊销该 API Key、重新生成，再 `vws logout && vws login --server … --client-id …`
 
 ## 5. 更新流程
 
@@ -260,7 +270,7 @@ vws get "GitHub" --field "api-key"         # 自定义字段名
 ```bash
 vws upgrade                    # 升到最新 release，sha256 校验
 vws upgrade --version vX.Y.Z   # 固定版本
-vws upgrade --token <pat>      # gh 未登录时用
+vws upgrade --token <pat>      # 可选：避开 GitHub 匿名 API 限流
 ```
 
 它下载对应平台产物、用 `checksums.txt` 校验、原地替换自身，并刷新 `~/.local/bin`
@@ -292,11 +302,11 @@ push `v*` tag → GitHub Actions 跑 vet/test/build → 五个平台产物加 `c
 
 | 命令 | 作用 | 需要先解锁 |
 |------|------|-----------|
-| `vws login` | 存服务地址 + API Key（client id/secret） | 否 |
-| `vws sync` | 刷新加密的库缓存；记录账号邮箱 | 否 |
-| `vws unlock` | 由主密码派生用户密钥并存入 keyring | 否 |
+| `vws login` | 存服务地址 + API Key；不带参数则复用已存的 | 否 |
+| `vws sync` | 刷新加密的库缓存；token 过期会自动续期 | 否 |
+| `vws unlock` | 先 sync，再由主密码派生用户密钥并存入 keyring | 否 |
 | `vws lock` | 删掉派生出的用户密钥 | — |
-| `vws logout` | 清空所有 keyring 条目与配置目录 | — |
+| `vws logout` | 清空所有 keyring 条目、`config.json` 与 sync 缓存 | — |
 | `vws list` | 列出条目名 | 是 |
 | `vws get` | 打印某个条目的某个字段 | 是 |
 | `vws run` | 带着条目字段作环境变量执行命令 | 是 |
@@ -309,9 +319,9 @@ push `v*` tag → GitHub Actions 跑 vet/test/build → 五个平台产物加 `c
 
 | 命令 | 参数 | 默认 | 含义 |
 |------|------|------|------|
-| `login` | `--server` | — | Vaultwarden 地址，`https://…` |
-| | `--client-id` | — | API Key 的 client id（`user.…`） |
-| | `--client-secret` | 交互输入 | client secret，省略则提示输入 |
+| `login` | `--server` | 已存配置 | Vaultwarden 地址，`https://…` |
+| | `--client-id` | 已存配置 | API Key 的 client id（`user.…`）；换 `--server` 时必填 |
+| | `--client-secret` | keyring，否则交互输入 | client secret，省略则复用已存的或提示输入 |
 | | `--allow-insecure-http` | `false` | 允许明文 `http://` 服务端 |
 | `unlock` | `--password` | 交互输入 | 主密码，省略则提示输入 |
 | `get` | `--field` | `password` | `password`/`username`/`uri`/`notes`/`totp`/自定义字段 |
@@ -322,10 +332,10 @@ push `v*` tag → GitHub Actions 跑 vet/test/build → 五个平台产物加 `c
 | | `--scope` | `global` | `global,project`（逗号分隔） |
 | | `--name` | 取自 `SKILL.md` / 目录名 | 技能名 |
 | `upgrade` | `--version` | 最新 | 目标 tag，`vX.Y.Z` |
-| | `--token` | `GITHUB_TOKEN` / `gh auth token` | 调 API 用的 GitHub token |
+| | `--token` | `GITHUB_TOKEN` / `gh auth token` / 匿名 | 可选，调 API 用的 GitHub token |
 | `install` | `--dir` | `~/.local/bin` | 安装目录 |
 
-flag 位置随意，条目名前后均可。不带参数执行 `vws` 会打印用法摘要。
+flag 位置随意，条目名前后均可；`--` 之后的参数原样传给子命令。不带参数执行 `vws` 会打印用法摘要。
 
 ### 6.2 状态模型
 
@@ -336,24 +346,32 @@ flag 位置随意，条目名前后均可。不带参数执行 `vws` 会打印�
 | 已解锁 | 有 | `list`/`get`/`run` |
 | 执行 `vws lock` | 已删 | 回到锁定态，API Key 与 token 保留 |
 | 执行 `vws logout` | 已删 | 全部清空，回到 3.1 |
+| `login` 换了 server 或 client id | 已删 | 旧账号的密钥、邮箱、KDF、缓存自动清掉，需重新 `unlock` |
 
 ### 6.3 常见报错
 
 | 报错 | 原因 |
 |------|------|
-| `vault locked; run 'vws unlock' first` | 已登录但没有用户密钥——见 3.4 |
-| `--server and --client-id are required` | `login` 不是状态查询命令，永远需要参数 |
-| `email unknown; run 'vws sync' once first` | 全新机器上 `unlock` 跑在 `sync` 之前 |
-| `decrypt user key (wrong password? KDF mismatch?)` | 主密码错，或 KDF 参数与服务端不一致 |
+| `vault locked; run 'vws unlock' first` | 已登录但没有用户密钥——见 3.3 |
+| `not logged in; run 'vws login' first` | 没有 config（从未登录或已 logout）——见 3.2 |
+| `--server and --client-id are required` | 本机首次登录必须带参数；之后裸 `vws login` 即可 |
+| `--client-id is required when switching --server` | 换服务器时不会把旧服的 client id 发给新服 |
+| `saved client secret was rejected; …` | 网页端轮换了 API Key——输入新 secret，或用 `--client-secret` |
+| `auto re-login with saved API key failed` | token 过期且已存 API Key 也被拒——重新 `vws login` |
+| `read … from keyring: …` | OS keyring 本身故障（没启 Secret Service、Keychain 锁定），不是登录过期 |
+| `refusing redirect to insecure URL` / `refusing cross-host redirect` | 服务端或反代把请求跳到 `http://` 或别的域名 |
+| `decrypt user key (wrong password? KDF mismatch?)` | 主密码错（KDF 参数每次 unlock 都会从服务端重取） |
 | `environment variable collision(s) after normalization` | 两个条目归一化到同一变量名 |
 | `skill source not found` | `.vws-source.json` 记录的源目录已不存在 |
 
 ## 设计
 
 - **认证**：Bitwarden OAuth2 client credentials（网页库 设置 → 安全 → API Key 生成），
-  token 401 自动刷新；client secret / tokens / 解密后的用户密钥全部存 **OS keyring**
-  （Windows 凭据管理器 / macOS Keychain / Linux Secret Service），磁盘上只有加密的
-  vault 缓存和非敏感 config。
+  401 时自动续期：先试 refresh token，再用已存 API Key 重新换 token；client secret /
+  tokens / 解密后的用户密钥全部存 **OS keyring**（Windows 凭据管理器 / macOS Keychain /
+  Linux Secret Service），磁盘上只有加密的 vault 缓存和非敏感 config。
+- **传输**：除非 login 时加了 `--allow-insecure-http`，只走 `https://`；跳转到 `http://` 或
+  别的域名一律拒绝，bearer token 和 client secret 不会被带走；遵守 `HTTPS_PROXY`。
 - **加密**：标准 Bitwarden 密钥链——PBKDF2/Argon2id KDF（salt=email，Argon2 先 SHA-256
   预哈希密码）→ HKDF-Expand("enc"/"mac") stretch → AES-256-CBC + HMAC-SHA256 解密
   `2.<iv>|<ct>|<mac>`，MAC 校验失败即拒绝。
@@ -369,7 +387,7 @@ flag 位置随意，条目名前后均可。不带参数执行 `vws` 会打印�
 - 组织（org）条目需要 RSA 组织密钥链，暂不支持，`list` 中会标注。
 - 导入损坏的条目会跳过并告警，不会中断整条命令。
 - 只读：无创建/修改条目能力。
-- KDF 参数优先取本地 config，缺失时走 `/identity/accounts/prelogin`。
+- KDF 参数每次 `unlock` 都从 `/identity/accounts/prelogin` 重取，`config.json` 里的只是备用。
 
 ## 构建与测试
 
