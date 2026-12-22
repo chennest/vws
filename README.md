@@ -103,8 +103,9 @@ vws skill add .agents/skills/vws --target agents  # one ecosystem only
 | codex   | `~/.codex/skills/`  | `.codex/skills/`  |
 | agents  | `~/.agents/skills/` | `.agents/skills/` |
 
-`--target` defaults to all three, `--scope` to `global`. Any directory holding a
-`SKILL.md` can be installed this way, not just this repo's skill.
+By default, vws installs to all three global skill directories. Use a single
+directory name for the skill. Add and update require regular source files and
+real destination directories. Removal checks for a regular `SKILL.md` first.
 
 ### 2.3 How `add` and `update` relate
 
@@ -157,24 +158,26 @@ vws login --server https://vault.example.com --client-id user.6a1c…
 # Logged in. Tokens stored in OS keyring. Next: vws unlock
 ```
 
-`--client-secret` accepts the secret inline for automation, but it then lands in
-shell history and the process argument list; prefer the prompt. When stdin is
-not a terminal (pipes, Git Bash/Mintty), the secret is read as one line from
-stdin. For a plain `http://` server, add `--allow-insecure-http`; the choice is
-remembered in the config, and redirects to `http://` or to another host are
-always refused.
+The interactive prompt hides the secret. For automation, use
+`vws login --client-secret-stdin` to read a new secret from a pipe and replace
+the saved value. Plain HTTP requires `--allow-insecure-http`. The client
+remembers this choice and rejects cross-host redirects and HTTPS downgrades.
+
+After upgrading from v0.3.3 or earlier, run `vws login` once to bind fresh
+credentials to the saved server and client ID. Enter the client secret at the
+prompt, then run `vws unlock`.
 
 ### 3.3 `unlock`
 
 ```bash
 vws unlock
 # Master password: <paste — not echoed>
-# Vault unlocked; keys stored in OS keyring.
+# Vault unlocked for 15m0s.
 ```
 
-`unlock` fetches the vault, records the account email, and re-reads the KDF
-parameters from the server every time, so a KDF or email change in the web vault
-never leaves you stuck with stale local parameters.
+Each unlock refreshes the vault, email address and KDF parameters. The default
+unlock lasts 15 minutes. Use `vws unlock --ttl 1h` for one hour or
+`vws unlock --password-stdin` to read a master password from a pipe.
 
 ### 3.4 Verify
 
@@ -187,7 +190,7 @@ If this prints `vault locked`, the user key is not in the keyring — `login` an
 
 ### 3.5 Coming back after a long break
 
-Nothing has to be re-entered. When the cached access token has expired, `sync`
+When the cached access token expires, `sync`
 and `unlock` renew it on their own — first with the refresh token, then with the
 saved `client_id` + `client_secret`:
 
@@ -198,13 +201,13 @@ vws sync
 
 A bare `vws login` (no flags) also works: it reuses the saved server, client id,
 and secret. Only if the API key was rotated in the web vault does it ask for the
-new secret (or, outside a terminal, tell you to pass `--client-secret`).
+new secret. Scripts can use `--client-secret-stdin`.
 
 ### 3.6 Locking again
 
 `vws lock` drops only the derived user key: the API key and cached tokens stay,
 so the next unlock needs the master password and nothing else. `vws logout`
-wipes all three keyring entries plus `config.json` and the sync cache, taking you
+wipes vws credentials, `config.json` and the sync cache, taking you
 back to step 3.1 (with `--server` / `--client-id` again).
 
 ## 4. Inject secrets into a process
@@ -299,13 +302,15 @@ custom field name.
 ```bash
 vws upgrade                    # latest release, sha256-verified
 vws upgrade --version vX.Y.Z   # pin a version
-vws upgrade --token <pat>      # optional: avoids GitHub's anonymous API rate limit
+vws upgrade --force            # reinstall even when the versions match
+vws upgrade --token-stdin      # optional GitHub token from stdin
 ```
 
-It downloads the matching artifact, verifies it against `checksums.txt`, replaces
-itself, and refreshes the `~/.local/bin` copy. Old files are kept as `.old` and
-cleaned up on the next upgrade. Config and keyring entries are untouched, so no
-re-login and no re-unlock.
+If the target version is already installed, the command exits. You can combine
+`--force` with `--version`. Every install requires a matching SHA256 entry in
+`checksums.txt`. After verification, vws replaces itself and refreshes the
+`~/.local/bin` copy. Windows may retain a running executable as `.old`
+until the next upgrade.
 
 ### 5.2 The skill
 
@@ -351,9 +356,10 @@ Push `v*` tag → GitHub Actions runs vet/test/build → five platform artifacts
 |---------|------|---------|---------|
 | `login` | `--server` | saved config | Vaultwarden URL, `https://…` |
 | | `--client-id` | saved config | API key client id (`user.…`); required when switching `--server` |
-| | `--client-secret` | keyring, else prompt | client secret; omit to reuse the saved one or be prompted |
+| | `--client-secret-stdin` | `false` | read a new client secret from stdin |
 | | `--allow-insecure-http` | `false` | permit a plain `http://` server |
-| `unlock` | `--password` | prompt | master password; omit to be prompted |
+| `unlock` | `--password-stdin` | `false` | read the master password from a pipe |
+| | `--ttl` | `15m` | positive unlock lifetime such as `30m` or `1h` |
 | `get` | `--field` | `password` | `password`/`username`/`uri`/`notes`/`totp`/custom field |
 | | `--username` | — | pick an account when several items share a name |
 | `run` | `--info` | `false` | print variable names and exit, no values |
@@ -362,7 +368,8 @@ Push `v*` tag → GitHub Actions runs vet/test/build → five platform artifacts
 | | `--scope` | `global` | `global,project` (comma-separated) |
 | | `--name` | from `SKILL.md` / dir name | skill name |
 | `upgrade` | `--version` | latest | target tag, `vX.Y.Z` |
-| | `--token` | `GITHUB_TOKEN` / `gh auth token` / anonymous | optional GitHub token for the API call |
+| | `--force` | `false` | allow reinstalling the current version |
+| | `--token-stdin` | `false` | read a GitHub token from stdin before checking the environment or gh |
 | `install` | `--dir` | `~/.local/bin` | install directory |
 
 Flags may appear before or after positional arguments; everything after `--` is
@@ -388,7 +395,7 @@ summary.
 | `not logged in; run 'vws login' first` | no config (never logged in, or after `logout`) — step 3.2 |
 | `--server and --client-id are required` | first login on this machine; afterwards a bare `vws login` is enough |
 | `--client-id is required when switching --server` | the old server's client id is never sent to a new server |
-| `saved client secret was rejected; …` | API key rotated in the web vault — enter the new secret, or pass `--client-secret` |
+| `saved client secret was rejected; …` | enter the rotated API key or use `--client-secret-stdin` |
 | `auto re-login with saved API key failed` | token expired and the saved API key was rejected too — `vws login` again |
 | `read … from keyring: …` | the OS keyring itself failed (no Secret Service, locked Keychain) — not an expired login |
 | `refusing redirect to insecure URL` / `refusing cross-host redirect` | the server or its reverse proxy redirects to `http://` or another host |
@@ -413,13 +420,11 @@ summary.
   MAC mismatch = hard reject.
 - **run injection** — the child environment is stripped of all `VWS_*` variables
   first, then the selected items' fields are added as `<NAME>_*`.
-- **Unlock lifetime** — `unlock` stores only the derived user key in the OS
-  keyring; the master password is never cached and there is no idle auto-lock.
-  On Windows the entry uses `CRED_PERSIST_LOCAL_MACHINE`, so it survives reboots
-  and stays valid for that OS user on that machine until `vws lock` (drops the
-  user key) or `vws logout` (drops everything). The key is base64, not
-  additionally encrypted — its protection is the OS keyring itself, so any
-  process running as that user can read it while the vault is unlocked.
+- Each unlock sets a fixed deadline. A background timer removes the user key at
+  expiry. Every key read also checks the deadline. If the timer is interrupted
+  by a reboot, an expired entry can remain in the keyring until the next read.
+  Processes running as the same OS user can access the keyring. Run `vws lock`
+  to remove the user key immediately.
 
 ## Known limitations
 

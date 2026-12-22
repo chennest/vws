@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
@@ -21,8 +22,8 @@ import (
 const usage = `vws — Vaultwarden secrets for local commands (a mini bws for Vaultwarden)
 
 Usage:
-  vws login   [--server URL --client-id ID]                    store/refresh server + API key
-  vws unlock  [--password PW]                                  derive & store vault keys
+  vws login   [--server URL --client-id ID] [--client-secret-stdin]  store/refresh server + API key
+  vws unlock  [--ttl 15m] [--password-stdin]                   temporarily unlock the vault
   vws lock                                                     forget vault keys
   vws sync                                                     refresh vault cache
   vws list                                                     list item names
@@ -32,7 +33,7 @@ Usage:
                                                                install a skill to agents
   vws skill update --name N                                    re-sync from recorded source
   vws skill remove NAME / vws skill list                       manage installed skills
-  vws upgrade [--version vX.Y.Z]                               self-upgrade from GitHub Release
+  vws upgrade [--version vX.Y.Z] [--force] [--token-stdin]     self-upgrade from GitHub Release
   vws install [--dir D]                                        安装到 ~/.local/bin 并配好 PATH
   vws logout                                                   wipe all stored state
   vws version
@@ -47,7 +48,21 @@ Manager); the vault cache on disk stays encrypted.
 func Usage() string { return usage }
 
 // Version is the tool version.
-const Version = "vws 0.3.3"
+const Version = "vws 0.3.4"
+
+// Reject legacy arguments before flag parsing so diagnostics never print a secret.
+func rejectInlineSecret(args []string, name string) error {
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		flagName, value, assigned := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if flagName == name || (flagName == name+"-stdin" && assigned && value != "true" && value != "false") {
+			return fmt.Errorf("use --%s-stdin to supply the secret through stdin", name)
+		}
+	}
+	return nil
+}
 
 // readHiddenInput reads a secret from the terminal without echo, or a single
 // line from stdin when not attached to a TTY (e.g. pipes or Mintty).
@@ -72,16 +87,19 @@ func readHiddenInput(prompt string) (string, error) {
 // Omitted flags fall back to the saved config and OS keyring so a bare
 // `vws login` can re-authenticate without re-entering server/API key.
 func Login(args []string) error {
+	if err := rejectInlineSecret(args, "client-secret"); err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
 	server := fs.String("server", "", "Vaultwarden server URL (https://...)")
 	clientID := fs.String("client-id", "", "API key client id (user.xxxxxxxx)")
-	clientSecret := fs.String("client-secret", "", "API key client secret (prompted if omitted)")
+	secretStdin := fs.Bool("client-secret-stdin", false, "read a fresh client secret from stdin instead of reusing the saved secret")
 	allowHTTP := fs.Bool("allow-insecure-http", false, "permit http:// server URLs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected argument(s): %s (use --server / --client-id flags)", strings.Join(fs.Args(), " "))
+		return fmt.Errorf("unexpected argument(s), use --server / --client-id flags")
 	}
 
 	cfg, err := store.LoadConfig()
@@ -104,11 +122,11 @@ func Login(args []string) error {
 		return fmt.Errorf("--server and --client-id are required")
 	}
 
-	sec := *clientSecret
+	var sec string
 	reusedSecret := false
 	sameTarget := srv == cfg.Server && cid == cfg.ClientID
-	if sec == "" && sameTarget {
-		saved, err := store.ClientSecret()
+	if !*secretStdin && sameTarget && cfg.LoginID != "" {
+		saved, _, err := store.Credentials(cfg)
 		if err != nil {
 			return fmt.Errorf("read client secret from keyring: %w", err)
 		}
@@ -136,7 +154,7 @@ func Login(args []string) error {
 	tr, err := c.Login(cid, sec)
 	if errors.Is(err, api.ErrInvalidCredentials) && reusedSecret {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
-			return fmt.Errorf("saved client secret was rejected; pass --client-secret or run in an interactive terminal")
+			return fmt.Errorf("saved client secret was rejected; use --client-secret-stdin or run in an interactive terminal")
 		}
 		fmt.Fprintf(os.Stderr, "vws: saved client secret was rejected; enter a new one.\n")
 		sec, err = readHiddenInput("Client secret: ")
@@ -151,27 +169,16 @@ func Login(args []string) error {
 	if err != nil {
 		return fmt.Errorf("login failed: %w", err)
 	}
-	if !sameTarget {
-		if err := store.DeleteUserKey(); err != nil {
-			return fmt.Errorf("clear previous account user key: %w", err)
-		}
-		if err := store.DeleteSyncCache(); err != nil {
-			return fmt.Errorf("clear previous account sync cache: %w", err)
-		}
-		cfg.Email = ""
-		cfg.Kdf = bwcrypto.KdfParams{}
+	next := store.Config{
+		Server:            c.BaseURL,
+		ClientID:          cid,
+		AllowInsecureHTTP: allowHTTPFlag && strings.HasPrefix(c.BaseURL, "http://"),
 	}
-	if err := store.SaveClientSecret(sec); err != nil {
-		return fmt.Errorf("store client secret in keyring: %w", err)
+	if sameTarget {
+		next.Email, next.Kdf = cfg.Email, cfg.Kdf
 	}
-	if err := store.SaveTokens(tr); err != nil {
-		return fmt.Errorf("store tokens in keyring: %w", err)
-	}
-	cfg.Server = c.BaseURL
-	cfg.ClientID = cid
-	cfg.AllowInsecureHTTP = allowHTTPFlag && strings.HasPrefix(c.BaseURL, "http://")
-	if err := store.SaveConfig(cfg); err != nil {
-		return fmt.Errorf("save config (local state may be inconsistent; run 'vws logout' to reset): %w", err)
+	if err := store.CommitLogin(*cfg, next, sec, tr); err != nil {
+		return err
 	}
 	if k, err := store.LoadUserKey(); err == nil && k != nil {
 		fmt.Println("Logged in. Tokens stored in OS keyring.")
@@ -184,13 +191,23 @@ func Login(args []string) error {
 // Unlock derives the user symmetric key from the master password and stores
 // it in the OS keyring.
 func Unlock(args []string) error {
+	if err := rejectInlineSecret(args, "password"); err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("unlock", flag.ExitOnError)
-	password := fs.String("password", "", "master password (prompted if omitted)")
+	passwordStdin := fs.Bool("password-stdin", false, "read the master password from a pipe")
+	ttl := fs.Duration("ttl", 15*time.Minute, "time until the vault automatically locks")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("usage: vws unlock [--password PW]")
+		return fmt.Errorf("usage: vws unlock [--ttl 15m] [--password-stdin]")
+	}
+	if *ttl <= 0 {
+		return fmt.Errorf("--ttl must be positive")
+	}
+	if *passwordStdin && term.IsTerminal(int(os.Stdin.Fd())) {
+		return fmt.Errorf("--password-stdin requires redirected input, use 'vws unlock' for a hidden prompt")
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
@@ -228,16 +245,12 @@ func Unlock(args []string) error {
 		return fmt.Errorf("prelogin: %w", perr)
 	}
 
-	pw := *password
+	pw, err := readHiddenInput("Master password: ")
+	if err != nil {
+		return fmt.Errorf("read password: %w", err)
+	}
 	if pw == "" {
-		var err error
-		pw, err = readHiddenInput("Master password: ")
-		if err != nil {
-			return fmt.Errorf("read password: %w", err)
-		}
-		if pw == "" {
-			return fmt.Errorf("empty master password")
-		}
+		return fmt.Errorf("empty master password")
 	}
 
 	master, err := bwcrypto.DeriveMasterKey(pw, cfg.Email, kdf)
@@ -256,16 +269,13 @@ func Unlock(args []string) error {
 	if _, err := bwcrypto.NewSymmetricKey(rawUserKey); err != nil {
 		return err
 	}
-	if err := store.SaveUserKey(rawUserKey); err != nil {
-		return fmt.Errorf("store user key in keyring: %w", err)
-	}
-	if err := store.SaveConfig(cfg); err != nil {
+	if err := store.SaveSync(cfg, sr); err != nil {
 		return err
 	}
-	if err := store.SaveSyncCache(sr); err != nil {
-		return err
+	if err := store.Unlock(cfg, rawUserKey, *ttl); err != nil {
+		return fmt.Errorf("unlock vault: %w", err)
 	}
-	fmt.Println("Vault unlocked; keys stored in OS keyring.")
+	fmt.Printf("Vault unlocked for %s.\n", *ttl)
 	return nil
 }
 
@@ -318,9 +328,8 @@ func Sync(args []string) error {
 	}
 	if cfg.Email == "" && sr.Profile.Email != "" {
 		cfg.Email = sr.Profile.Email
-		_ = store.SaveConfig(cfg)
 	}
-	if err := store.SaveSyncCache(sr); err != nil {
+	if err := store.SaveSync(cfg, sr); err != nil {
 		return err
 	}
 	personal, org := 0, 0
@@ -808,9 +817,9 @@ func authedSync(cfg *store.Config) (*api.SyncResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := store.LoadTokens()
+	sec, t, err := store.Credentials(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("read tokens from keyring: %w", err)
+		return nil, err
 	}
 	if t != nil && t.AccessToken != "" {
 		c.Token = t.AccessToken
@@ -822,15 +831,11 @@ func authedSync(cfg *store.Config) (*api.SyncResponse, error) {
 			return nil, err
 		}
 	}
-	sec, err := store.ClientSecret()
-	if err != nil {
-		return nil, fmt.Errorf("read client secret from keyring: %w", err)
-	}
 	tr, err := renewTokenWith(c, cfg.ClientID, t, sec)
 	if err != nil {
 		return nil, err
 	}
-	if err := store.SaveTokens(tr); err != nil {
+	if err := store.SaveTokens(cfg, tr); err != nil {
 		return nil, fmt.Errorf("store tokens in keyring: %w", err)
 	}
 	c.Token = tr.AccessToken

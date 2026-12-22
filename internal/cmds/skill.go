@@ -1,7 +1,10 @@
 package cmds
 
 import (
+	"bytes"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,10 +19,10 @@ import (
 
 // skillTarget describes one agent ecosystem's skill locations.
 type skillTarget struct {
-	id          string
-	label       string
-	globalDir   string // ~/<agent>/skills
-	projectDir  string // ./.<agent>/skills
+	id         string
+	label      string
+	globalDir  string // ~/<agent>/skills
+	projectDir string // ./.<agent>/skills
 }
 
 func skillTargets() []skillTarget {
@@ -36,10 +39,10 @@ func skillTargets() []skillTarget {
 const manifestName = ".vws-source.json"
 
 type skillManifest struct {
-	Source   string    `json:"source"`
-	AddedAt  time.Time `json:"added_at"`
-	Target   string    `json:"target"`
-	Scope    string    `json:"scope"`
+	Source  string    `json:"source"`
+	AddedAt time.Time `json:"added_at"`
+	Target  string    `json:"target"`
+	Scope   string    `json:"scope"`
 }
 
 var skillNameRe = regexp.MustCompile(`(?m)^name:\s*(\S+)`)
@@ -64,79 +67,160 @@ func resolveSkillSource(src string) (string, error) {
 		return "", fmt.Errorf("skill source not found: %s", src)
 	}
 	if !info.IsDir() {
-		return filepath.Dir(src), nil
+		if filepath.Base(src) != "SKILL.md" {
+			return "", fmt.Errorf("expected a skill directory or SKILL.md")
+		}
+		src = filepath.Dir(src)
 	}
-	if _, err := os.Stat(filepath.Join(src, "SKILL.md")); err != nil {
-		return "", fmt.Errorf("%s has no SKILL.md inside", src)
+	info, err = os.Lstat(filepath.Join(src, "SKILL.md"))
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s has no regular SKILL.md inside", src)
 	}
-	abs, err := filepath.Abs(src)
-	if err != nil {
-		return "", err
-	}
-	return abs, nil
+	return filepath.Abs(src)
 }
 
-// copySkillDir copies srcDir into dstParent/<name>, excluding vws manifests.
-func copySkillDir(srcDir, dstParent, name string) (string, error) {
-	dst := filepath.Join(dstParent, name)
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return "", err
+func validateSkillName(name string) error {
+	if !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, "/\\:\x00") ||
+		strings.TrimSpace(name) != name || strings.HasSuffix(name, ".") {
+		return fmt.Errorf("invalid skill name %q: expected a single directory name", name)
 	}
-	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+	return nil
+}
+
+// Open the agent's skills directory from the project or home directory.
+// Refuse redirected agent/skills directories before any writes or removals.
+func openSkillParent(dir string, create bool) (*os.Root, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("cannot determine the home directory")
+	}
+	agent := filepath.Dir(dir)
+	root, err := os.OpenRoot(filepath.Dir(agent))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	for _, part := range []string{filepath.Base(agent), filepath.Join(filepath.Base(agent), "skills")} {
+		if create {
+			if err := root.Mkdir(part, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return nil, err
+			}
+		}
+		info, err := root.Lstat(part)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("expected a real directory at %s", part)
+		}
+	}
+	return root.OpenRoot(filepath.Join(filepath.Base(agent), "skills"))
+}
+
+func checkSkillDir(parent *os.Root, name string) (os.FileInfo, error) {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("expected a real skill directory for %q", name)
+	}
+	return info, nil
+}
+
+func installSkill(srcDir, dstParent, name, target, scope string) error {
+	parent, err := openSkillParent(dstParent, true)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if err := parent.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	info, err := checkSkillDir(parent, name)
+	if err != nil {
+		return err
+	}
+	dst, err := parent.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	src, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	err = fs.WalkDir(src.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			rel, _ := filepath.Rel(srcDir, path)
-			if rel == "." {
+			sourceInfo, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if os.SameFile(sourceInfo, info) {
+				return fmt.Errorf("skill destination overlaps its source")
+			}
+			if path == "." {
 				return nil
 			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+			return dst.MkdirAll(path, 0o755)
 		}
 		if d.Name() == manifestName {
-			return nil // stale manifests from the source are not copied
+			return nil
 		}
-		rel, rerr := filepath.Rel(srcDir, path)
-		if rerr != nil {
-			return rerr
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("expected a regular file at %s", path)
 		}
-		return copyFile(path, filepath.Join(dst, rel))
+		in, err := src.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		return writeSkillFile(dst, path, in)
 	})
 	if err != nil {
-		return "", err
+		return err
 	}
-	return dst, nil
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+	m := skillManifest{Source: srcDir, AddedAt: time.Now().UTC(), Target: target, Scope: scope}
+	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.Create(dst)
+	return writeSkillFile(dst, manifestName, bytes.NewReader(data))
+}
+
+// Replace the directory entry without truncating the target of an existing link.
+func writeSkillFile(dst *os.Root, name string, in io.Reader) error {
+	tmp := ".vws-" + rand.Text()
+	out, err := dst.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func writeManifest(skillDir, source, target, scope string) error {
-	m := skillManifest{Source: source, AddedAt: time.Now().UTC(), Target: target, Scope: scope}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
+	defer dst.Remove(tmp)
+	_, copyErr := io.Copy(out, in)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(skillDir, manifestName), b, 0o644)
+	return dst.Rename(tmp, name)
 }
 
-func readManifest(skillDir string) (*skillManifest, error) {
-	b, err := os.ReadFile(filepath.Join(skillDir, manifestName))
+func readManifest(dir, name string) (*skillManifest, error) {
+	parent, err := openSkillParent(dir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	if _, err := checkSkillDir(parent, name); err != nil {
+		return nil, err
+	}
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	b, err := root.ReadFile(manifestName)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +275,9 @@ func parseScopeList(spec string) ([]string, error) {
 func targetDir(t skillTarget, scope string) string {
 	if scope == "project" {
 		return t.projectDir
+	}
+	if !filepath.IsAbs(t.globalDir) {
+		return ""
 	}
 	return t.globalDir
 }
@@ -252,19 +339,17 @@ func skillAdd(args []string) error {
 	if name == "" {
 		name = parseSkillName(src)
 	}
-	if name == "" || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("invalid skill name %q", name)
+	if err := validateSkillName(name); err != nil {
+		return err
 	}
 
 	for _, t := range targets {
 		for _, scope := range scopes {
-			dst, err := copySkillDir(src, targetDir(t, scope), name)
-			if err != nil {
+			dir := targetDir(t, scope)
+			if err := installSkill(src, dir, name, t.id, scope); err != nil {
 				return fmt.Errorf("install to %s(%s): %w", t.id, scope, err)
 			}
-			if err := writeManifest(dst, src, t.id, scope); err != nil {
-				return err
-			}
+			dst := filepath.Join(dir, name)
 			rel, _ := filepath.Rel(mustWd(), dst)
 			fmt.Printf("  ✓ %-7s %-7s %s\n", t.id, scope, rel)
 		}
@@ -278,8 +363,8 @@ func skillUpdate(args []string) error {
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"target": true, "scope": true, "name": true})); err != nil {
 		return err
 	}
-	if *nameFlag == "" {
-		return fmt.Errorf("--name is required for update (or run add again to re-install)")
+	if err := validateSkillName(*nameFlag); err != nil {
+		return err
 	}
 	targets, err := parseTargetList(*targetSpec)
 	if err != nil {
@@ -292,17 +377,20 @@ func skillUpdate(args []string) error {
 	updated := 0
 	for _, t := range targets {
 		for _, scope := range scopes {
-			dst := filepath.Join(targetDir(t, scope), *nameFlag)
-			m, err := readManifest(dst)
-			if err != nil {
+			m, err := readManifest(targetDir(t, scope), *nameFlag)
+			if errors.Is(err, os.ErrNotExist) {
 				fmt.Printf("  – %-7s %-7s %s: 未安装或无来源记录（用 add 安装）\n", t.id, scope, *nameFlag)
 				continue
 			}
-			if _, err := copySkillDir(m.Source, targetDir(t, scope), *nameFlag); err != nil {
-				return fmt.Errorf("update %s(%s): %w", t.id, scope, err)
+			if err != nil {
+				return fmt.Errorf("read %s(%s) skill manifest: %w", t.id, scope, err)
 			}
-			if err := writeManifest(dst, m.Source, t.id, scope); err != nil {
+			src, err := resolveSkillSource(m.Source)
+			if err != nil {
 				return err
+			}
+			if err := installSkill(src, targetDir(t, scope), *nameFlag, t.id, scope); err != nil {
+				return fmt.Errorf("update %s(%s): %w", t.id, scope, err)
 			}
 			fmt.Printf("  ✓ %-7s %-7s ← %s\n", t.id, scope, m.Source)
 			updated++
@@ -321,6 +409,9 @@ func skillRemove(args []string) error {
 		return fmt.Errorf("usage: vws skill remove NAME [--target ...] [--scope ...]")
 	}
 	name := fs.Arg(0)
+	if err := validateSkillName(name); err != nil {
+		return err
+	}
 	targets, err := parseTargetList(*targetSpec)
 	if err != nil {
 		return err
@@ -331,17 +422,32 @@ func skillRemove(args []string) error {
 	}
 	for _, t := range targets {
 		for _, scope := range scopes {
-			dst := filepath.Join(targetDir(t, scope), name)
-			if _, err := os.Stat(dst); err != nil {
+			dir := targetDir(t, scope)
+			if err := removeSkill(dir, name); errors.Is(err, os.ErrNotExist) {
 				continue
-			}
-			if err := os.RemoveAll(dst); err != nil {
+			} else if err != nil {
 				return fmt.Errorf("remove %s(%s): %w", t.id, scope, err)
 			}
-			fmt.Printf("  ✓ removed %-7s %-7s %s\n", t.id, scope, dst)
+			fmt.Printf("  ✓ removed %-7s %-7s %s\n", t.id, scope, filepath.Join(dir, name))
 		}
 	}
 	return nil
+}
+
+func removeSkill(dir, name string) error {
+	parent, err := openSkillParent(dir, false)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if _, err := checkSkillDir(parent, name); err != nil {
+		return err
+	}
+	marker, err := parent.Lstat(filepath.Join(name, "SKILL.md"))
+	if err != nil || !marker.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove %q without a regular SKILL.md", name)
+	}
+	return parent.RemoveAll(name)
 }
 
 func skillList(args []string) error {
@@ -371,7 +477,7 @@ func skillList(args []string) error {
 			fmt.Printf("%s [%s] %s:\n", t.label, scope, rel)
 			for _, n := range names {
 				src := ""
-				if m, err := readManifest(filepath.Join(dir, n)); err == nil {
+				if m, err := readManifest(dir, n); err == nil {
 					src = "  ← " + m.Source
 				}
 				fmt.Printf("  %s%s\n", n, src)

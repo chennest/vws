@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	userAgent      = "vws/0.1.0"
+	userAgent      = "vws/0.3.4"
 	deviceType     = "14" // CLI
 	deviceIdent    = "vws"
 	deviceName     = "vws (Vaultwarden secrets CLI)"
@@ -42,11 +42,11 @@ type Profile struct {
 
 // PreloginResponse is POST /identity/accounts/prelogin.
 type PreloginResponse struct {
-	KdfTypeRaw      int   `json:"kdfType"`
-	KdfAlias        int   `json:"kdf"` // Vaultwarden legacy name
-	KdfIterations   int   `json:"kdfIterations"`
-	KdfMemory       *int  `json:"kdfMemory"`
-	KdfParallelism  *int  `json:"kdfParallelism"`
+	KdfTypeRaw     int  `json:"kdfType"`
+	KdfAlias       int  `json:"kdf"` // Vaultwarden legacy name
+	KdfIterations  int  `json:"kdfIterations"`
+	KdfMemory      *int `json:"kdfMemory"`
+	KdfParallelism *int `json:"kdfParallelism"`
 }
 
 // Cipher is one vault item.
@@ -75,8 +75,8 @@ type Cipher struct {
 
 // SyncResponse is the subset of /api/sync we need.
 type SyncResponse struct {
-	Profile Profile   `json:"profile"`
-	Ciphers []Cipher  `json:"ciphers"`
+	Profile Profile  `json:"profile"`
+	Ciphers []Cipher `json:"ciphers"`
 	Folders []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -96,14 +96,14 @@ type Client struct {
 func New(baseURL string, allowInsecureHTTP bool) (*Client, error) {
 	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
-		return nil, fmt.Errorf("invalid server URL %q: must start with https:// or http://", baseURL)
+		return nil, fmt.Errorf("server URL must start with https:// or http://")
 	}
 	if strings.HasPrefix(u, "http://") && !allowInsecureHTTP {
 		return nil, fmt.Errorf("insecure http:// server rejected (use --allow-insecure-http to override)")
 	}
 	parsed, err := url.Parse(u)
-	if err != nil || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid server URL %q", baseURL)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return nil, fmt.Errorf("invalid server URL: supply a host and optional path without credentials, query or fragment")
 	}
 	expectedHost := parsed.Host
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -117,11 +117,11 @@ func New(baseURL string, allowInsecureHTTP bool) (*Client, error) {
 				if len(via) >= 10 {
 					return fmt.Errorf("stopped after 10 redirects")
 				}
-				if !allowInsecureHTTP && req.URL.Scheme != "https" {
-					return fmt.Errorf("refusing redirect to insecure URL %s", req.URL.Scheme+"://"+req.URL.Host)
+				if req.URL.Scheme != "https" && (via[len(via)-1].URL.Scheme == "https" || !allowInsecureHTTP) {
+					return fmt.Errorf("refusing redirect to insecure URL")
 				}
 				if !strings.EqualFold(req.URL.Host, expectedHost) {
-					return fmt.Errorf("refusing cross-host redirect to %s", req.URL.Host)
+					return fmt.Errorf("refusing cross-host redirect")
 				}
 				return nil
 			},
@@ -132,13 +132,13 @@ func New(baseURL string, allowInsecureHTTP bool) (*Client, error) {
 // Login performs the OAuth2 client-credentials token request.
 func (c *Client) Login(clientID, clientSecret string) (*TokenResponse, error) {
 	form := url.Values{
-		"grant_type":      {"client_credentials"},
-		"scope":           {"api"},
-		"client_id":       {clientID},
-		"client_secret":   {clientSecret},
-		"deviceType":      {deviceType},
+		"grant_type":       {"client_credentials"},
+		"scope":            {"api"},
+		"client_id":        {clientID},
+		"client_secret":    {clientSecret},
+		"deviceType":       {deviceType},
 		"deviceIdentifier": {deviceIdent},
-		"deviceName":      {deviceName},
+		"deviceName":       {deviceName},
 	}
 	return c.token(form)
 }
@@ -166,15 +166,15 @@ func (c *Client) token(form url.Values) (*TokenResponse, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: token endpoint returned HTTP %d", ErrInvalidCredentials, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
+	}
 	body, err := readBounded(resp)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("%w: token endpoint returned %s: %s", ErrInvalidCredentials, resp.Status, snippet(body))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token endpoint returned %s: %s", resp.Status, snippet(body))
 	}
 	var tr TokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
@@ -200,12 +200,12 @@ func (c *Client) Prelogin(email string) (*PreloginResponse, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prelogin returned HTTP %d", resp.StatusCode)
+	}
 	body, err := readBounded(resp)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("prelogin returned %s: %s", resp.Status, snippet(body))
 	}
 	var pr PreloginResponse
 	if err := json.Unmarshal(body, &pr); err != nil {
@@ -227,15 +227,15 @@ func (c *Client) Sync() (*SyncResponse, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := readBounded(resp)
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("sync returned %s: %s", resp.Status, snippet(body))
+		return nil, fmt.Errorf("sync returned HTTP %d", resp.StatusCode)
+	}
+	body, err := readBounded(resp)
+	if err != nil {
+		return nil, err
 	}
 	var sr SyncResponse
 	if err := json.Unmarshal(body, &sr); err != nil {
@@ -264,13 +264,4 @@ func readBounded(resp *http.Response) ([]byte, error) {
 		return nil, fmt.Errorf("response body exceeds %d bytes", maxBodyBytes)
 	}
 	return b, nil
-}
-
-// Never include more than 4 KiB of an error body in an error message.
-func snippet(body []byte) string {
-	const limit = 4096
-	if len(body) > limit {
-		body = body[:limit]
-	}
-	return strings.TrimSpace(string(body))
 }

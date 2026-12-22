@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +20,79 @@ import (
 
 func mkItem(name, user string) plainItem {
 	return plainItem{Name: name, Username: user, Password: "pw-" + user}
+}
+
+func TestSecretArguments(t *testing.T) {
+	for _, tc := range []struct {
+		run  func([]string) error
+		flag string
+	}{
+		{Login, "--client-secret"},
+		{Unlock, "--password"},
+		{Upgrade, "--token"},
+	} {
+		for _, args := range [][]string{{tc.flag, "private"}, {tc.flag + "=private"}, {tc.flag + "-stdin=private"}} {
+			err := tc.run(args)
+			if err == nil || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), tc.flag+"-stdin") {
+				t.Fatalf("expected safe migration advice for %s, got %v", tc.flag, err)
+			}
+		}
+	}
+	if err := Unlock([]string{"--ttl", "0"}); err == nil || !strings.Contains(err.Error(), "--ttl") {
+		t.Fatal("zero unlock lifetime accepted")
+	}
+}
+
+func TestSkillBoundaries(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"", ".", "..", "../other", `..\other`, "/absolute", "x:y", "name. "} {
+		if err := validateSkillName(name); err == nil {
+			t.Fatalf("accepted unsafe name %q", name)
+		}
+	}
+	if err := os.Mkdir("source", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("source/SKILL.md", "---\nname: example\n---")
+	run := func(args ...string) error {
+		return Skill(append(args, "--target", "agents", "--scope", "project"))
+	}
+	if err := run("add", "source/SKILL.md"); err != nil {
+		t.Fatal(err)
+	}
+	write("source/SKILL.md", "updated")
+	parent := filepath.Join(".agents", "skills")
+	file := filepath.Join(parent, "example", "SKILL.md")
+	if err := os.Link(file, "outside.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("update", "--name", "example"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile("outside.md"); err != nil || string(data) != "---\nname: example\n---" {
+		t.Fatalf("update modified a linked file outside the skill: %v", err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "updated" {
+		t.Fatalf("update failed: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(parent, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("remove", "other"); err == nil {
+		t.Fatal("directory without SKILL.md accepted")
+	}
+	if err := run("remove", "example"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("skill still present: %v", err)
+	}
 }
 
 // fixture mirrors a typical vault's shape: URL-named items with several

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +27,6 @@ const githubRepo = "chennest/vws"
 type ghAsset struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"`
-	URL  string `json:"url"`
 	Size int    `json:"size"`
 }
 
@@ -35,13 +35,10 @@ type ghRelease struct {
 	Assets  []ghAsset `json:"assets"`
 }
 
-// resolveGithubToken optionally finds a GitHub token: --token flag >
-// VWS_GITHUB_TOKEN / GITHUB_TOKEN env > `gh auth token`. For public repos a
+// resolveGithubToken optionally finds a GitHub token in
+// VWS_GITHUB_TOKEN / GITHUB_TOKEN or `gh auth token`. For public repos a
 // token is optional (supplying one avoids GitHub's anonymous rate limit).
-func resolveGithubToken(flagToken string) string {
-	if flagToken != "" {
-		return flagToken
-	}
+func resolveGithubToken() string {
 	for _, k := range []string{"VWS_GITHUB_TOKEN", "GITHUB_TOKEN"} {
 		if v := os.Getenv(k); v != "" {
 			return v
@@ -71,19 +68,20 @@ func ghAPI(url, token string, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API %s: %s", resp.Status, snippet(body))
 	}
 	return json.Unmarshal(body, out)
 }
 
 // ghDownloadAsset streams a release asset (binary content).
 func ghDownloadAsset(a ghAsset, token string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, a.URL, nil)
+	assetURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/assets/%d", githubRepo, a.ID)
+	req, err := http.NewRequest(http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -98,17 +96,9 @@ func ghDownloadAsset(a ghAsset, token string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("download %s: %s %s", a.Name, resp.Status, snippet(body))
+		return nil, fmt.Errorf("download %s: HTTP %d", a.Name, resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
-}
-
-func snippet(b []byte) string {
-	if len(b) > 512 {
-		b = b[:512]
-	}
-	return strings.TrimSpace(string(b))
 }
 
 // extractBinaryFromArchive pulls the vws executable out of the release
@@ -151,86 +141,136 @@ func extractBinaryFromArchive(archive []byte, name string) ([]byte, error) {
 	}
 }
 
+// The release workflow writes one sha256sum entry per archive.
+func archiveChecksum(manifest []byte, name string) ([]byte, error) {
+	var checksum []byte
+	for _, line := range strings.Split(string(manifest), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[1] != name {
+			continue
+		}
+		if checksum != nil {
+			return nil, fmt.Errorf("checksums.txt 中 %s 的校验值重复", name)
+		}
+		sum, err := hex.DecodeString(fields[0])
+		if err != nil || len(sum) != sha256.Size {
+			return nil, fmt.Errorf("checksums.txt 中 %s 的 SHA256 格式无效", name)
+		}
+		checksum = sum
+	}
+	if checksum == nil {
+		return nil, fmt.Errorf("checksums.txt 中缺少 %s 的 SHA256 校验值", name)
+	}
+	return checksum, nil
+}
+
 // Upgrade implements `vws upgrade`: download the latest (or --version)
 // release from GitHub and replace the running executable in place.
 func Upgrade(args []string) error {
-	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
-	version := fs.String("version", "", "target version tag (default: latest release)")
-	tokenFlag := fs.String("token", "", "GitHub token (default: GITHUB_TOKEN env or gh auth token)")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"version": true, "token": true})); err != nil {
+	if err := rejectInlineSecret(args, "token"); err != nil {
 		return err
 	}
+	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
+	version := fs.String("version", "", "target version tag (default: latest release)")
+	force := fs.Bool("force", false, "reinstall even if the target version is already installed")
+	tokenStdin := fs.Bool("token-stdin", false, "read a GitHub token from stdin")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"version": true})); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: vws upgrade [--version vX.Y.Z] [--force] [--token-stdin]")
+	}
 
-	token := resolveGithubToken(*tokenFlag)
-
-	// Locate the release.
-	var rel ghRelease
+	current := strings.TrimPrefix(Version, "vws ")
+	releasePath := "latest"
 	if *version != "" {
-		v := strings.TrimPrefix(*version, "v")
-		url := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/v%s", githubRepo, v)
-		if err := ghAPI(url, token, &rel); err != nil {
-			return fmt.Errorf("查询 release v%s: %w", v, err)
+		target := strings.TrimPrefix(*version, "v")
+		if !*force && target == current {
+			fmt.Printf("已是指定版本 v%s，无需升级。\n", current)
+			return nil
+		}
+		releasePath = "tags/" + url.PathEscape("v"+target)
+	}
+
+	var token string
+	if *tokenStdin {
+		var err error
+		token, err = readHiddenInput("GitHub token: ")
+		if err != nil {
+			return fmt.Errorf("read GitHub token: %w", err)
+		}
+		if token == "" {
+			return fmt.Errorf("empty GitHub token")
 		}
 	} else {
-		url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", githubRepo)
-		if err := ghAPI(url, token, &rel); err != nil {
-			return fmt.Errorf("查询最新 release: %w", err)
-		}
+		token = resolveGithubToken()
+	}
+	var rel ghRelease
+	releaseURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/%s", githubRepo, releasePath)
+	if err := ghAPI(releaseURL, token, &rel); err != nil {
+		return fmt.Errorf("查询 release %s: %w", releasePath, err)
+	}
+	if !*force && strings.TrimPrefix(rel.TagName, "v") == current {
+		fmt.Printf("已是最新版本 v%s，无需升级。\n", current)
+		return nil
 	}
 	fmt.Printf("目标版本: %s（当前 %s）\n", rel.TagName, Version)
 
+	newBin, err := downloadUpgrade(rel, token)
+	if err != nil {
+		return err
+	}
+	return installUpgrade(newBin, rel.TagName)
+}
+
+func downloadUpgrade(rel ghRelease, token string) ([]byte, error) {
 	// Pick the asset for this platform.
 	wantExt := ".tar.gz"
 	if runtime.GOOS == "windows" {
 		wantExt = ".zip"
 	}
+	archiveName := "vws-" + runtime.GOOS + "-" + runtime.GOARCH + wantExt
 	var archiveAsset, checksumAsset *ghAsset
 	for i := range rel.Assets {
-		a := rel.Assets[i]
-		if a.Name == "checksums.txt" {
-			checksumAsset = &rel.Assets[i]
-		}
-		if strings.HasSuffix(a.Name, wantExt) && strings.Contains(a.Name, runtime.GOOS+"-"+runtime.GOARCH) {
-			archiveAsset = &rel.Assets[i]
+		a := &rel.Assets[i]
+		switch a.Name {
+		case "checksums.txt":
+			checksumAsset = a
+		case archiveName:
+			archiveAsset = a
 		}
 	}
 	if archiveAsset == nil {
-		return fmt.Errorf("release %s 没有 %s/%s 的产物", rel.TagName, runtime.GOOS, runtime.GOARCH)
+		return nil, fmt.Errorf("release %s 没有 %s/%s 的产物", rel.TagName, runtime.GOOS, runtime.GOARCH)
+	}
+	if checksumAsset == nil {
+		return nil, fmt.Errorf("release %s 缺少 checksums.txt，已停止升级", rel.TagName)
+	}
+	manifest, err := ghDownloadAsset(*checksumAsset, token)
+	if err != nil {
+		return nil, fmt.Errorf("下载 checksums.txt: %w", err)
+	}
+	want, err := archiveChecksum(manifest, archiveAsset.Name)
+	if err != nil {
+		return nil, err
 	}
 
 	fmt.Printf("下载 %s (%.1f MiB)...\n", archiveAsset.Name, float64(archiveAsset.Size)/(1<<20))
 	archiveBytes, err := ghDownloadAsset(*archiveAsset, token)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Verify checksum when checksums.txt is published.
-	if checksumAsset != nil {
-		sumBytes, err := ghDownloadAsset(*checksumAsset, token)
-		if err == nil {
-			want := ""
-			for _, line := range strings.Split(string(sumBytes), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) == 2 && fields[1] == archiveAsset.Name {
-					want = fields[0]
-				}
-			}
-			if want != "" {
-				sum := sha256.Sum256(archiveBytes)
-				got := hex.EncodeToString(sum[:])
-				if got != want {
-					return fmt.Errorf("sha256 校验失败：want %s got %s", want, got)
-				}
-				fmt.Println("sha256 校验通过")
-			}
-		}
+	got := sha256.Sum256(archiveBytes)
+	if !bytes.Equal(got[:], want) {
+		return nil, fmt.Errorf("sha256 校验失败：want %x got %x", want, got)
 	}
+	fmt.Println("sha256 校验通过")
 
-	newBin, err := extractBinaryFromArchive(archiveBytes, archiveAsset.Name)
-	if err != nil {
-		return err
-	}
+	return extractBinaryFromArchive(archiveBytes, archiveAsset.Name)
+}
 
+func installUpgrade(newBin []byte, tag string) error {
 	// Replace the running executable: rename self to .old, write the new
 	// binary at the original path. On Windows a running exe cannot be
 	// deleted, so the stale .old is cleaned up on the next upgrade.
@@ -252,7 +292,7 @@ func Upgrade(args []string) error {
 	if err := os.Remove(old); err != nil {
 		fmt.Printf("（旧版本 %s 将在下次升级时清理）\n", old)
 	}
-	fmt.Printf("已升级到 %s：%s\n", rel.TagName, exe)
+	fmt.Printf("已升级到 %s：%s\n", tag, exe)
 	if !samePath(exe, installedPath()) {
 		syncInstalledCopy(newBin)
 	}

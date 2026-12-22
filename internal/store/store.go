@@ -3,11 +3,11 @@
 package store
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	keyringService = "vws"
+	keyringService    = "vws"
 	entryClientSecret = "client_secret"
 	entryTokens       = "tokens"
 	entryUserKey      = "user_key"
@@ -31,6 +31,8 @@ type Config struct {
 	Email             string             `json:"email"`
 	Kdf               bwcrypto.KdfParams `json:"kdf"`
 	AllowInsecureHTTP bool               `json:"allow_insecure_http,omitempty"`
+	LoginID           string             `json:"login_id,omitempty"`
+	Slot              int                `json:"credential_slot,omitempty"`
 }
 
 // Tokens is the cached OAuth2 session, persisted in the keyring as JSON.
@@ -67,6 +69,9 @@ func LoadConfig() (*Config, error) {
 	var c Config
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config.json: %w", err)
+	}
+	if c.Slot < 0 || c.Slot > 2 || (c.Slot == 0) != (c.LoginID == "") {
+		return nil, errors.New("invalid credential slot in config.json")
 	}
 	return &c, nil
 }
@@ -140,24 +145,20 @@ func keyringDelete(user string) error {
 	return err
 }
 
-// SaveClientSecret / ClientSecret manage the OAuth2 client secret.
-func SaveClientSecret(s string) error { return keyringSet(entryClientSecret, s) }
-func ClientSecret() (string, error)   { return keyringGet(entryClientSecret) }
-
-// SaveTokens / LoadTokens manage the cached OAuth2 tokens.
-func SaveTokens(t *api.TokenResponse) error {
+func saveTokens(slot int, t *api.TokenResponse) error {
+	name := entry(entryTokens, slot)
 	if t == nil {
-		return keyringDelete(entryTokens)
+		return keyringDelete(name)
 	}
 	b, err := json.Marshal(&Tokens{AccessToken: t.AccessToken, RefreshToken: t.RefreshToken})
 	if err != nil {
 		return err
 	}
-	return keyringSet(entryTokens, string(b))
+	return keyringSet(name, string(b))
 }
 
-func LoadTokens() (*Tokens, error) {
-	v, err := keyringGet(entryTokens)
+func loadTokens(slot int) (*Tokens, error) {
+	v, err := keyringGet(entry(entryTokens, slot))
 	if err != nil || v == "" {
 		return nil, err
 	}
@@ -168,25 +169,91 @@ func LoadTokens() (*Tokens, error) {
 	return &t, nil
 }
 
-// SaveUserKey / LoadUserKey / DeleteUserKey manage the decrypted 64-byte
-// user symmetric key (base64 in the keyring, protected by the OS).
-func SaveUserKey(raw []byte) error {
-	return keyringSet(entryUserKey, base64.StdEncoding.EncodeToString(raw))
+type unlockSession struct {
+	Server    string
+	ClientID  string
+	ExpiresAt time.Time
+	UserKey   []byte
 }
 
-func LoadUserKey() (*bwcrypto.SymmetricKey, error) {
+// Read and expire under the same lock so an old timer cannot clear a newer unlock.
+func currentSession() (*unlockSession, error) {
 	v, err := keyringGet(entryUserKey)
 	if err != nil || v == "" {
 		return nil, err
 	}
-	raw, err := base64.StdEncoding.DecodeString(v)
-	if err != nil {
-		return nil, fmt.Errorf("stored user key is corrupt: %w", err)
+	var session unlockSession
+	if json.Unmarshal([]byte(v), &session) != nil || !time.Now().Before(session.ExpiresAt) {
+		// Pre-expiry versions stored only a base64 key.
+		return nil, keyringDelete(entryUserKey)
 	}
-	return bwcrypto.NewSymmetricKey(raw)
+	return &session, nil
 }
 
-func DeleteUserKey() error { return keyringDelete(entryUserKey) }
+func LoadUserKey() (*bwcrypto.SymmetricKey, error) {
+	var key *bwcrypto.SymmetricKey
+	err := withState(nil, func() error {
+		session, err := currentSession()
+		if err != nil || session == nil {
+			return err
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			return err
+		}
+		if cfg.LoginID == "" || cfg.Server != session.Server || cfg.ClientID != session.ClientID {
+			return keyringDelete(entryUserKey)
+		}
+		key, err = bwcrypto.NewSymmetricKey(session.UserKey)
+		return err
+	})
+	return key, err
+}
+
+func DeleteUserKey() error {
+	return withState(nil, func() error { return keyringDelete(entryUserKey) })
+}
+
+// Publish the key last. A failed timer launch leaves no new session to clean up.
+func Unlock(cfg *Config, raw []byte, ttl time.Duration) error {
+	return withState(cfg, func() error {
+		if ttl <= 0 || cfg.LoginID == "" {
+			return errors.New("unlock requires a login and a positive lifetime")
+		}
+		expires := time.Now().Add(ttl)
+		data, err := json.Marshal(unlockSession{cfg.Server, cfg.ClientID, expires, raw})
+		if err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		timer := exec.Command(exe, "_expire", expires.Format(time.RFC3339Nano))
+		timer.SysProcAttr = timerProcess()
+		if err := timer.Start(); err != nil {
+			return fmt.Errorf("start auto-lock: %w", err)
+		}
+		_ = timer.Process.Release()
+		return keyringSet(entryUserKey, string(data))
+	})
+}
+
+// Expire removes the key even when the CLI is idle. LoadUserKey independently
+// checks the deadline in case the timer was interrupted by a reboot.
+func Expire(deadline string) error {
+	expires, err := time.Parse(time.RFC3339Nano, deadline)
+	if err != nil {
+		return errors.New("invalid auto-lock deadline")
+	}
+	for time.Now().Before(expires) {
+		time.Sleep(time.Until(expires))
+	}
+	return withState(nil, func() error {
+		_, err := currentSession()
+		return err
+	})
+}
 
 // SaveSyncCache / LoadSyncCache persist the (still-encrypted) vault snapshot.
 func SaveSyncCache(sr *api.SyncResponse) error {
@@ -249,17 +316,22 @@ func DeleteConfig() error {
 // Wipe removes every stored secret and config (logout).
 // Attempts every deletion even if an earlier one fails.
 func Wipe() error {
-	var errs []error
-	for _, e := range []string{entryClientSecret, entryTokens, entryUserKey} {
-		if err := keyringDelete(e); err != nil {
-			errs = append(errs, fmt.Errorf("keyring %s: %w", e, err))
+	return withState(nil, func() error {
+		var errs []error
+		for slot := 0; slot <= 2; slot++ {
+			if err := clearSlot(slot); err != nil {
+				errs = append(errs, err)
+			}
 		}
-	}
-	if err := DeleteSyncCache(); err != nil {
-		errs = append(errs, fmt.Errorf("sync cache: %w", err))
-	}
-	if err := DeleteConfig(); err != nil {
-		errs = append(errs, fmt.Errorf("config: %w", err))
-	}
-	return errors.Join(errs...)
+		if err := keyringDelete(entryUserKey); err != nil {
+			errs = append(errs, err)
+		}
+		if err := DeleteSyncCache(); err != nil {
+			errs = append(errs, fmt.Errorf("sync cache: %w", err))
+		}
+		if err := DeleteConfig(); err != nil {
+			errs = append(errs, fmt.Errorf("config: %w", err))
+		}
+		return errors.Join(errs...)
+	})
 }

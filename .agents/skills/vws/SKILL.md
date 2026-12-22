@@ -28,7 +28,8 @@ description: 使用 vws（Vaultwarden secrets CLI）把个人 Bitwarden/Vaultwar
 ```powershell
 # 一次性初始化（已配置过则跳过）
 vws login --server https://vault.example.com --client-id user.xxxx   # secret 会提示输入
-vws unlock                                                           # 输主密码（终端输入，勿贴聊天）；会顺带 sync 并记下账号邮箱
+vws unlock                                                           # 终端隐藏输入主密码，自动 sync，默认解锁 15 分钟
+vws unlock --ttl 1h                                                  # 本次解锁一小时
 
 # 之后很久没用也不用重配：token 过期 sync/unlock 会自动用已存 API key 续期
 vws sync                                    # 刷新库缓存
@@ -50,7 +51,8 @@ vws lock / vws logout                       # 锁定 / 清除全部本地状态�
 - 环境变量命名：条目名与字段名转大写、只保留 `[A-Z0-9]`，其余**每个字符各换一个** `_`（不合并），如 `cloud.example.com` → `CLOUD_EXAMPLE_COM_PASSWORD`，自定义字段 `api-key` → `CLOUD_EXAMPLE_COM_API_KEY`
 - 空字段不生成变量：条目备注留空就没有 `_NOTES`，而不是给空值
 - 两个条目归一化到同一变量名且值不同时直接失败（`environment variable collision(s) after normalization`），不会静默覆盖某个秘钥
-- 非交互环境（管道、Git Bash/Mintty）下 secret / 主密码从 stdin 读一行，也可用 `--client-secret` / `--password` 传入
+- 脚本通过管道配合 `vws login --client-secret-stdin`、`vws unlock --password-stdin` 或 `vws upgrade --token-stdin` 传入一行密钥。交互时直接使用隐藏输入。
+- 从 v0.3.3 及更早版本升级后，执行一次 `vws login` 并重新输入 client secret，再执行 `vws unlock`，服务器和 client ID 可复用。
 
 ## skill 分发命令
 
@@ -87,6 +89,7 @@ vws install                 # 装到 ~/.local/bin（三平台统一）；Windows
 
 vws upgrade                 # 升到最新 GitHub Release（公开仓库匿名即可；有 GITHUB_TOKEN / gh 登录会自动带上，免匿名限流）
 vws upgrade --version vX.Y.Z  # 升到指定版本
+vws upgrade --force           # 同版本默认跳过，加此参数可以重装，仍须校验 SHA256
 ```
 
 - 下载对应平台产物 → sha256 校验（checksums.txt）→ 原地替换当前二进制，**并自动同步刷新 `~/.local/bin` 安装副本**；Windows 下旧文件存为 `.old`，下次升级自动清理
@@ -111,10 +114,10 @@ vws upgrade --version vX.Y.Z  # 升到指定版本
 | 已登录未解锁 | 无 | `sync` 可用；`list` 报 `vault locked; run 'vws unlock' first` |
 | 已解锁 | 有 | `list` / `get` / `run` |
 | `vws lock` | 已删 | 回到锁定态，API Key 与 token 保留 |
-| `vws logout` | 已删 | 三个 keyring 条目 + config.json + sync 缓存全清，回到带参数的 `login` |
+| `vws logout` | 已删 | 清理 vws 的凭据、config.json 和同步缓存，回到带参数的 `login` |
 | `login` 换了 server 或 client-id | 已删 | 旧账号的用户密钥、邮箱、KDF、缓存自动清掉，需重新 `unlock` |
 
-`unlock` 的有效期没有上限、也没有闲置自动锁定：Windows 下凭据为 `CRED_PERSIST_LOCAL_MACHINE`，重启仍有效，直到 `lock`/`logout`。密钥在 keyring 里是 base64 而非再加密，保护来自 OS 凭据管理器本身——解锁期间同 OS 用户的任何进程都能读到，跑不可信代码前先 `vws lock`。
+解锁默认有效期为 15 分钟，读条目不会续期。后台计时进程到期清理 keyring 中的用户密钥，每次取密钥也会检查期限。计时进程中断时，过期记录可能保留到下次读取。解锁期间同一 OS 用户的其他进程也能读取 keyring，跑不可信代码前先执行 `vws lock`。
 
 ## 常见报错对照
 
@@ -124,7 +127,7 @@ vws upgrade --version vX.Y.Z  # 升到指定版本
 | `not logged in; run 'vws login' first` | 没有 config（从未登录或已 logout），带 `--server --client-id` 登录 |
 | `--server and --client-id are required` | 本机没有已存配置时首次 login 必须带参数；已登录过的话裸 `vws login` 即可 |
 | `--client-id is required when switching --server` | 换服务器时不会把旧服的 client_id 带过去，显式指定 |
-| `saved client secret was rejected; ...` | 网页端轮换过 API Key：交互终端会直接提示输入新 secret，非交互环境用 `--client-secret` |
+| `saved client secret was rejected; ...` | 网页端轮换过 API Key，交互终端会提示输入新 secret，脚本用 `--client-secret-stdin` |
 | `auto re-login with saved API key failed` | token 过期且已存 API key 也被拒，按上一条重新 `vws login` |
 | `read ... from keyring: ...` | OS keyring 本身故障（Linux 未启 Secret Service、Keychain 锁定等），不是登录过期 |
 | `refusing redirect to insecure URL` / `refusing cross-host redirect` | 服务端（或反代）把请求跳到 http 或别的域名，修反代配置 |

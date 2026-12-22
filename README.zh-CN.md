@@ -95,8 +95,8 @@ vws skill add .agents/skills/vws --target agents  # 只装某一个生态
 | codex   | `~/.codex/skills/`  | `.codex/skills/`   |
 | agents  | `~/.agents/skills/` | `.agents/skills/`  |
 
-`--target` 默认三个全装，`--scope` 默认 `global`。任何含 `SKILL.md` 的目录都能这样装，
-不限于本仓库的技能。
+默认向三个目标的全局目录安装。技能名只能是单个目录名。技能目录要包含普通文件
+`SKILL.md`，`remove` 会在删除前检查它。安装和更新要求源文件与目标目录为普通文件和真实目录。
 
 ### 2.3 `add` 与 `update` 的关系
 
@@ -145,18 +145,23 @@ vws login --server https://vault.example.com --client-id user.6a1c…
 # Logged in. Tokens stored in OS keyring. Next: vws unlock
 ```
 
-`--client-secret` 可以内联传 secret 用于自动化，但那样会留在 shell 历史和进程参数里，
-优先用交互提示。stdin 不是终端时（管道、Git Bash/Mintty）会从 stdin 读一行作为 secret。
-服务端是明文 `http://` 时需加 `--allow-insecure-http`，这个选择会记进 config；
-跳转到 `http://` 或别的域名一律拒绝。
+交互登录会隐藏输入。脚本可以用 `vws login --client-secret-stdin` 从标准输入读一行，
+这会优先使用传入的新密钥。HTTP 服务端需要显式加 `--allow-insecure-http`，选择会记入配置。
+客户端会拒绝跨主机跳转和 HTTPS 降级。
+
+从 v0.3.3 及更早版本升级后，请先执行一次 `vws login` 并重新输入 client secret，再执行
+`vws unlock`。登录会复用原来的服务器地址和 client ID，把新凭据绑定到该账号。
 
 ### 3.3 `unlock`
 
 ```bash
 vws unlock
 # Master password: <粘贴，不回显>
-# Vault unlocked; keys stored in OS keyring.
+# Vault unlocked for 15m0s.
 ```
+
+默认解锁 15 分钟，从解锁成功时起算。用 `vws unlock --ttl 1h` 可以改为一小时。
+脚本可以用 `vws unlock --password-stdin` 从管道读取主密码。
 
 `unlock` 会拉取库、记下账号邮箱，并且每次都从服务端重新取 KDF 参数——网页端改过
 KDF 或邮箱也不会被本地旧参数卡死。
@@ -172,7 +177,7 @@ vws list        # 每行一个条目名
 
 ### 3.5 很久没用之后
 
-什么都不用重新输。缓存的 access token 过期后，`sync` 和 `unlock` 会自己续期——先试
+缓存的 access token 过期后，`sync` 和 `unlock` 会自己续期，先试
 refresh token，再用已存的 `client_id` + `client_secret` 重新换：
 
 ```bash
@@ -181,12 +186,12 @@ vws sync
 ```
 
 不带参数的 `vws login` 也可以：直接复用已存的服务地址、client id 和 secret。只有网页端
-轮换过 API Key 时才会让你输新 secret（非终端环境下会提示改用 `--client-secret`）。
+轮换过 API Key 时才会让你输新 secret（脚本用 `--client-secret-stdin`）。
 
 ### 3.6 重新上锁
 
 `vws lock` 只删派生出的用户密钥，API Key 和缓存 token 都保留，下次 `unlock` 只需要
-主密码。`vws logout` 则清掉三个 keyring 条目加 `config.json` 和 sync 缓存，回到 3.1
+主密码。`vws logout` 则清掉所有 vws 凭据、`config.json` 和同步缓存，回到 3.1
 （需要重新带 `--server` / `--client-id` 登录）。
 
 ## 4. 给进程注入环境变量
@@ -270,12 +275,14 @@ vws get "GitHub" --field "api-key"         # 自定义字段名
 ```bash
 vws upgrade                    # 升到最新 release，sha256 校验
 vws upgrade --version vX.Y.Z   # 固定版本
-vws upgrade --token <pat>      # 可选：避开 GitHub 匿名 API 限流
+vws upgrade --force            # 即使目标版本相同也重新安装
+vws upgrade --token-stdin      # 可选，从标准输入读取 GitHub token
 ```
 
-它下载对应平台产物、用 `checksums.txt` 校验、原地替换自身，并刷新 `~/.local/bin`
-里的安装副本。旧文件存为 `.old`，下次升级自动清理。config 与 keyring 条目不受影响，
-不需要重新登录或重新解锁。
+目标版本与当前版本相同时，命令直接退出。`--force` 可与 `--version` 一起使用。
+所有安装都需要通过 `checksums.txt` 中对应平台压缩包的 SHA256 校验。
+校验通过后，程序原地替换自身，并刷新 `~/.local/bin`
+里的安装副本。Windows 下运行中的旧文件会保留为 `.old`，下次升级自动清理。
 
 ### 5.2 skill
 
@@ -321,9 +328,10 @@ push `v*` tag → GitHub Actions 跑 vet/test/build → 五个平台产物加 `c
 |------|------|------|------|
 | `login` | `--server` | 已存配置 | Vaultwarden 地址，`https://…` |
 | | `--client-id` | 已存配置 | API Key 的 client id（`user.…`）；换 `--server` 时必填 |
-| | `--client-secret` | keyring，否则交互输入 | client secret，省略则复用已存的或提示输入 |
+| | `--client-secret-stdin` | `false` | 从标准输入读取新的 client secret |
 | | `--allow-insecure-http` | `false` | 允许明文 `http://` 服务端 |
-| `unlock` | `--password` | 交互输入 | 主密码，省略则提示输入 |
+| `unlock` | `--password-stdin` | `false` | 从管道读取主密码 |
+| | `--ttl` | `15m` | 解锁有效期，支持正的时长，如 `30m`、`1h` |
 | `get` | `--field` | `password` | `password`/`username`/`uri`/`notes`/`totp`/自定义字段 |
 | | `--username` | — | 同名条目多账号时指定账号 |
 | `run` | `--info` | `false` | 只打印变量名后退出，不打印值 |
@@ -332,7 +340,8 @@ push `v*` tag → GitHub Actions 跑 vet/test/build → 五个平台产物加 `c
 | | `--scope` | `global` | `global,project`（逗号分隔） |
 | | `--name` | 取自 `SKILL.md` / 目录名 | 技能名 |
 | `upgrade` | `--version` | 最新 | 目标 tag，`vX.Y.Z` |
-| | `--token` | `GITHUB_TOKEN` / `gh auth token` / 匿名 | 可选，调 API 用的 GitHub token |
+| | `--force` | `false` | 允许重新安装当前版本 |
+| | `--token-stdin` | `false` | 从标准输入读取 GitHub token，优先于环境变量和 gh |
 | `install` | `--dir` | `~/.local/bin` | 安装目录 |
 
 flag 位置随意，条目名前后均可；`--` 之后的参数原样传给子命令。不带参数执行 `vws` 会打印用法摘要。
@@ -356,7 +365,7 @@ flag 位置随意，条目名前后均可；`--` 之后的参数原样传给子�
 | `not logged in; run 'vws login' first` | 没有 config（从未登录或已 logout）——见 3.2 |
 | `--server and --client-id are required` | 本机首次登录必须带参数；之后裸 `vws login` 即可 |
 | `--client-id is required when switching --server` | 换服务器时不会把旧服的 client id 发给新服 |
-| `saved client secret was rejected; …` | 网页端轮换了 API Key——输入新 secret，或用 `--client-secret` |
+| `saved client secret was rejected; …` | 网页端轮换了 API Key，重新输入或用 `--client-secret-stdin` |
 | `auto re-login with saved API key failed` | token 过期且已存 API Key 也被拒——重新 `vws login` |
 | `read … from keyring: …` | OS keyring 本身故障（没启 Secret Service、Keychain 锁定），不是登录过期 |
 | `refusing redirect to insecure URL` / `refusing cross-host redirect` | 服务端或反代把请求跳到 `http://` 或别的域名 |
@@ -376,11 +385,10 @@ flag 位置随意，条目名前后均可；`--` 之后的参数原样传给子�
   预哈希密码）→ HKDF-Expand("enc"/"mac") stretch → AES-256-CBC + HMAC-SHA256 解密
   `2.<iv>|<ct>|<mac>`，MAC 校验失败即拒绝。
 - **run 注入**：子进程环境先剥离所有 `VWS_*` 变量，再叠加所选条目的字段（`<NAME>_*`）。
-- **解锁有效期**：`unlock` 只把派生出的用户密钥存进 OS keyring，主密码不缓存，也没有
-  闲置自动锁定。Windows 下该凭据为 `CRED_PERSIST_LOCAL_MACHINE`，重启后仍有效，对该机器
-  上这个系统用户长期可用，直到 `vws lock`（删用户密钥）或 `vws logout`（全删）。密钥是
-  base64 编码而非再加密一层，保护来自 OS keyring 本身——解锁期间，同用户的任何进程都能
-  读出来。
+- **解锁有效期**从解锁起固定计时，读取条目不会延长时限。后台计时进程到期时清理
+  keyring 中的用户密钥，命令每次读取密钥也会检查期限。若计时进程因关机等原因中断，
+  过期记录可能保留到下一次读取。解锁期间，同一系统用户的进程仍可访问 keyring。
+  执行 `vws lock` 可立即清除用户密钥。
 
 ## 已知限制
 

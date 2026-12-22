@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"vws/internal/cmds"
+	"vws/internal/store"
 )
 
 func main() {
@@ -18,6 +19,11 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "_expire":
+		if len(os.Args) != 3 {
+			os.Exit(2)
+		}
+		err = store.Expire(os.Args[2])
 	case "login":
 		err = cmds.Login(os.Args[2:])
 	case "unlock":

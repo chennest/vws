@@ -86,6 +86,26 @@ func TestLoginInvalidCredentials(t *testing.T) {
 	}
 }
 
+func TestHTTPErrorRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "sensitive response", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, login := c.Login("user.1", "example")
+	_, refresh := c.Refresh("example")
+	_, prelogin := c.Prelogin("user@example.com")
+	_, sync := c.Sync()
+	for _, err := range []error{login, refresh, prelogin, sync} {
+		if err == nil || strings.Contains(err.Error(), "sensitive") || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("expected only HTTP status, got %v", err)
+		}
+	}
+}
+
 func TestLoginServerErrorNotInvalidCredentials(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
