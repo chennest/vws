@@ -1,6 +1,6 @@
 # vws — Vaultwarden secrets for local commands
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
 
 `vws` 从 Bitwarden/Vaultwarden 密码库取秘钥，在运行时注入到命令的环境变量里，
 脚本和 AI agent 都不需要把明文放进上下文或落到磁盘。Go 单二进制，零运行时依赖。

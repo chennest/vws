@@ -31,10 +31,10 @@ jobs:
         run: go build -trimpath -ldflags "-s -w" -o "vws-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" .
       - name: Package (zip)
         if: matrix.archive == 'zip'
-        run: zip "vws-${{ matrix.goos }}-${{ matrix.goarch }}.zip" "vws-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" README.md README.zh-CN.md
+        run: zip "vws-${{ matrix.goos }}-${{ matrix.goarch }}.zip" "vws-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" README.md README.zh-CN.md LICENSE
       - name: Package (tar.gz)
         if: matrix.archive != 'zip'
-        run: tar czf "vws-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" "vws-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" README.md README.zh-CN.md
+        run: tar czf "vws-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" "vws-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" README.md README.zh-CN.md LICENSE
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

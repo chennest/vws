@@ -1,6 +1,6 @@
 # vws — Vaultwarden secrets for local commands
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
 
 `vws` fetches secrets from your Bitwarden/Vaultwarden vault and injects them as
 environment variables into a command at run time, so scripts and AI agents never
